@@ -167,8 +167,7 @@ struct Shader
 	std::vector<uint32_t> code;
 	std::vector<TableEntry> first, second;
 	uint32_t threads[3];
-	uint32_t lanes;                // the wave lane count 'PSV0' declares (minimum and maximum)
-	uint32_t rsrc2;                // the second word of the directory entry of kind 0x7
+	uint32_t lanes;                // the wave lane count 'PSV0' declares (minimum and maximum; 0: left open)
 	bool expect_made;
 };
 
@@ -199,8 +198,10 @@ Bytes container_of(const Shader &s)
 	put32(block, uint32_t(module.size()));
 	put32(block, 0);
 	block.insert(block.end(), stream.begin(), stream.end());
+	// The entry of kind 0x7: the part's own program header and the four bytes where the bitcode would be, as in the
+	// Windows console's containers (FINDINGS 2026-12-01).
 	Bytes words7;
-	for (uint32_t w : { 0u, s.rsrc2, 0u, s.threads[0], s.threads[1], s.threads[2], 0u })
+	for (uint32_t w : { 0x00050066u, 0x80000000u, 0x4C495844u, 0x106u, 0x10u, 4u, 0x43424F4Eu })
 		put32(words7, w);
 	const Bytes words12(16, 0);
 
@@ -308,15 +309,13 @@ int main(int argc, char **argv)
 	const std::vector<TableEntry> table_s2 = { { 3, 0, 1, 0, 2 } };
 	const std::vector<TableEntry> buffer_uav = { { 0x0303, 0, 0, 0, 0x0204 } };
 
-	// Wave64, 64 x 1 x 1 threads; user registers s0..s3, the group number in s4; 512 bytes of group memory.
+	// Wave64, 64 x 1 x 1 threads, the group's shared memory, a barrier, a swizzle, a lane mask, a buffer store.
 	Shader lanes_and_memory = {
 		"door_wave64_lds_buffer",
 		{
 			0xBE830380u,               // s_mov_b32 s3, 0
 			0xF4080201u, 0xFA000000u,  // s_load_dwordx4 s[8:11], s[2:3], 0x0
-			0x8F058604u,               // s_lshl_b32 s5, s4, 6
-			0x4A020005u,               // v_add_nc_u32 v1, s5, v0
-			0x34020282u,               // v_lshlrev_b32 v1, 2, v1
+			0x34020082u,               // v_lshlrev_b32 v1, 2, v0
 			0x34060082u,               // v_lshlrev_b32 v3, 2, v0
 			0xD8340000u, 0x00000103u,  // ds_write_b32 v3, v1
 			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
@@ -335,8 +334,7 @@ int main(int argc, char **argv)
 		table_s2,
 		buffer_uav,
 		{ 64, 1, 1 },
-		64,
-		0x8088u,  // USER_SGPR 4, TGID_X_EN, LDS_SIZE 1 (512 bytes)
+		0,
 		true,
 	};
 
@@ -357,8 +355,41 @@ int main(int argc, char **argv)
 		{ { 0x0300, 0, 0, 0, 0x0208 }, { 0x0303, 8, 1, 0, 0x0208 } },
 		{ 8, 8, 1 },
 		32,
-		0x0808u,  // USER_SGPR 4, TIDIG_COMP_CNT 1 (v0 and v1)
 		true,
+	};
+
+	// Made for 32 lanes, keeping a value in vcc_hi (free there) and saving EXEC in its 32-lane form: the door must take
+	// it as a 32-lane program, not as one using both forms.
+	Shader wave32_vcc_hi = {
+		"door_wave32_vcc_hi",
+		{
+			0xBEEB0387u,  // s_mov_b32 vcc_hi, 7
+			0x7D88008Fu,  // v_cmp_gt_u32 vcc_lo, 15, v0
+			0xBE8C3C6Au,  // s_and_saveexec_b32 s12, vcc_lo
+			0x4A02006Bu,  // v_add_nc_u32 v1, vcc_hi, v0
+			0x887E0C7Eu,  // s_or_b32 exec_lo, exec_lo, s12
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2,
+		buffer_uav,
+		{ 32, 1, 1 },
+		0,
+		true,
+	};
+
+	// Reads its group's number (s4, filled by the hardware from the shader's settings): it waits until the door knows
+	// where a shader states those settings.
+	Shader group_number = {
+		"door_waits_group_number",
+		{
+			0x4A020004u,  // v_add_nc_u32 v1, s4, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2,
+		buffer_uav,
+		{ 64, 1, 1 },
+		0,
+		false,
 	};
 
 	// A message to the hardware, which the door does not read: the shader is refused, with the reason in the log.
@@ -372,12 +403,11 @@ int main(int argc, char **argv)
 		buffer_uav,
 		{ 64, 1, 1 },
 		64,
-		0x0008u,
 		false,
 	};
 
 	int failures = 0;
-	for (const Shader *s : { &lanes_and_memory, &images, &refused })
+	for (const Shader *s : { &lanes_and_memory, &images, &wave32_vcc_hi, &group_number, &refused })
 		failures += run(*s, folder) ? 0 : 1;
 	std::printf("%s\n", failures ? "door test: FAILED" : "door test: all as expected");
 	return failures ? 1 : 0;
