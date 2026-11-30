@@ -97,12 +97,21 @@ struct TableEntry
 	uint32_t a, b, c, d, e;
 };
 
-// The module: header (its number at +0x40), record at +0xC0, code at +0x140 with filler to a multiple of 64
-// bytes, the first table, the second table, the name record.
-Bytes module_of(const std::vector<uint32_t> &code, const std::vector<TableEntry> &first,
-                const std::vector<TableEntry> &second)
+// The setup words the Windows console's shader compiler keeps before the code (FINDINGS 2026-12-01): COMPUTE_PGM_RSRC2 and
+// the thread counts; the record names the user registers (+0x14, upper half) and the group memory used (+0x4C).
+struct Setup
 {
-	constexpr size_t kRecordAt = 0xC0, kCodeAt = 0x140;
+	uint32_t rsrc2;
+	uint32_t threads[3];
+	uint32_t lds_used;
+};
+
+// The module: header (its number at +0x40), record at +0xC0 (0x70 bytes), an eight-byte place, the setup words, code
+// at +0x150 with filler to a multiple of 64 bytes, the first table, the second table, the name record.
+Bytes module_of(const std::vector<uint32_t> &code, const std::vector<TableEntry> &first,
+                const std::vector<TableEntry> &second, const Setup &setup)
+{
+	constexpr size_t kRecordAt = 0xC0, kCodeAt = 0x150;
 	Bytes m;
 	put_tag(m, "FSSM");
 	put32(m, 0x101);
@@ -158,6 +167,13 @@ Bytes module_of(const std::vector<uint32_t> &code, const std::vector<TableEntry>
 	set32(m, kRecordAt + 0x60, uint32_t(name_at - 0x10));
 	set32(m, kRecordAt + 0x68, 1);
 	set32(m, kRecordAt + 0x6C, 20 + length);
+	set32(m, kRecordAt + 0x14, ((setup.rsrc2 >> 1) & 31) << 16);
+	set32(m, kRecordAt + 0x4C, setup.lds_used);
+	set32(m, kRecordAt + 0x70, 0xDEADBEEFu);
+	set32(m, kRecordAt + 0x74, 0xDEADBEEFu);
+	set32(m, kRecordAt + 0x78, setup.rsrc2);
+	for (int i = 0; i < 3; i++)
+		set32(m, kRecordAt + 0x7C + 4 * i, setup.threads[i]);
 	return m;
 }
 
@@ -168,6 +184,9 @@ struct Shader
 	std::vector<TableEntry> first, second;
 	uint32_t threads[3];
 	uint32_t lanes;                // the wave lane count 'PSV0' declares (minimum and maximum; 0: left open)
+	uint32_t rsrc2;                // the setup word COMPUTE_PGM_RSRC2
+	uint32_t lds_used;             // the group memory the record says the shader uses
+	bool setup_mismatch;           // the setup words' thread counts differ from 'PSV0's
 	bool expect_made;
 };
 
@@ -188,7 +207,8 @@ Bytes container_of(const Shader &s)
 	put32(psv, 0);  // no resource records
 
 	// 'DXIL': program header, directory, the entries' bytes, then "NOBC" where the bitcode offset points.
-	const Bytes module = module_of(s.code, s.first, s.second);
+	Setup setup = { s.rsrc2, { s.threads[0] + (s.setup_mismatch ? 1u : 0u), s.threads[1], s.threads[2] }, s.lds_used };
+	const Bytes module = module_of(s.code, s.first, s.second, setup);
 	const Bytes stream = zlib_stored(module);
 	Bytes block;
 	put_tag(block, "XBCH");
@@ -308,14 +328,20 @@ int main(int argc, char **argv)
 	// A descriptor table in s2 (root parameter 0), holding at its place 0 a writable raw buffer.
 	const std::vector<TableEntry> table_s2 = { { 3, 0, 1, 0, 2 } };
 	const std::vector<TableEntry> buffer_uav = { { 0x0303, 0, 0, 0, 0x0204 } };
+	// COMPUTE_PGM_RSRC2: four user registers (s0..s3), and what the hardware fills after them.
+	constexpr uint32_t kUser4 = 4u << 1, kTgidX = 1u << 7, kTgSize = 1u << 10, kTwoThreadNumbers = 1u << 11;
+	constexpr uint32_t kGroupMemory512 = 1u << 15;
 
-	// Wave64, 64 x 1 x 1 threads, the group's shared memory, a barrier, a swizzle, a lane mask, a buffer store.
+	// Wave64, 64 x 1 x 1 threads, its group's number in s4, the group's shared memory (512 bytes reserved), a
+	// barrier, a swizzle, a lane mask, a buffer store.
 	Shader lanes_and_memory = {
 		"door_wave64_lds_buffer",
 		{
 			0xBE830380u,               // s_mov_b32 s3, 0
 			0xF4080201u, 0xFA000000u,  // s_load_dwordx4 s[8:11], s[2:3], 0x0
-			0x34020082u,               // v_lshlrev_b32 v1, 2, v0
+			0x8F058604u,               // s_lshl_b32 s5, s4, 6
+			0x4A020005u,               // v_add_nc_u32 v1, s5, v0
+			0x34020282u,               // v_lshlrev_b32 v1, 2, v1
 			0x34060082u,               // v_lshlrev_b32 v3, 2, v0
 			0xD8340000u, 0x00000103u,  // ds_write_b32 v3, v1
 			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
@@ -331,11 +357,7 @@ int main(int argc, char **argv)
 			0x88FE0C7Eu,               // s_or_b64 exec, exec, s[12:13]
 			0xBF810000u,               // s_endpgm
 		},
-		table_s2,
-		buffer_uav,
-		{ 64, 1, 1 },
-		0,
-		true,
+		table_s2, buffer_uav, { 64, 1, 1 }, 0, kUser4 | kTgidX | kGroupMemory512, 260, false, true,
 	};
 
 	// Wave32, 8 x 8 x 1 threads; a read-only texture at place 0 and a writable texture at place 1 of the table in
@@ -351,11 +373,8 @@ int main(int argc, char **argv)
 			0xF0201F08u, 0x00040400u,  // image_store v[4:7], v[0:1], s[16:23] dmask:0xf dim:2D unorm
 			0xBF810000u,               // s_endpgm
 		},
-		table_s2,
-		{ { 0x0300, 0, 0, 0, 0x0208 }, { 0x0303, 8, 1, 0, 0x0208 } },
-		{ 8, 8, 1 },
-		32,
-		true,
+		table_s2, { { 0x0300, 0, 0, 0, 0x0208 }, { 0x0303, 8, 1, 0, 0x0208 } }, { 8, 8, 1 }, 32,
+		kUser4 | kTwoThreadNumbers, 0, false, true,
 	};
 
 	// Made for 32 lanes, keeping a value in vcc_hi (free there) and saving EXEC in its 32-lane form: the door must take
@@ -370,26 +389,50 @@ int main(int argc, char **argv)
 			0x887E0C7Eu,  // s_or_b32 exec_lo, exec_lo, s12
 			0xBF810000u,  // s_endpgm
 		},
-		table_s2,
-		buffer_uav,
-		{ 32, 1, 1 },
-		0,
-		true,
+		table_s2, buffer_uav, { 32, 1, 1 }, 0, kUser4, 0, false, true,
 	};
 
-	// Reads its group's number (s4, filled by the hardware from the shader's settings): it waits until the door knows
-	// where a shader states those settings.
+	// Reads its group's number in s4, the first register the hardware fills after the four user registers.
 	Shader group_number = {
-		"door_waits_group_number",
+		"door_group_number",
 		{
 			0x4A020004u,  // v_add_nc_u32 v1, s4, v0
 			0xBF810000u,  // s_endpgm
 		},
-		table_s2,
-		buffer_uav,
-		{ 64, 1, 1 },
-		0,
-		false,
+		table_s2, buffer_uav, { 64, 1, 1 }, 0, kUser4 | kTgidX, 0, false, true,
+	};
+
+	// Made for 64 lanes, reads its group's wave count and place in s5 (after the group number in s4).
+	Shader wave_place = {
+		"door_wave64_wave_place",
+		{
+			0x7D8800BFu,  // v_cmp_gt_u32 vcc, 63, v0
+			0xBE8C246Au,  // s_and_saveexec_b64 s[12:13], vcc
+			0x4A020005u,  // v_add_nc_u32 v1, s5, v0
+			0x88FE0C7Eu,  // s_or_b64 exec, exec, s[12:13]
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 128, 1, 1 }, 0, kUser4 | kTgidX | kTgSize, 0, false, true,
+	};
+
+	// Reads s0, a user register its table does not name: refused.
+	Shader unnamed_user = {
+		"door_refused_unnamed_user_register",
+		{
+			0x4A020000u,  // v_add_nc_u32 v1, s0, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 64, 1, 1 }, 0, kUser4, 0, false, false,
+	};
+
+	// Setup words whose thread counts differ from 'PSV0's: refused, never used.
+	Shader mismatch = {
+		"door_refused_setup_mismatch",
+		{
+			0x4A020004u,  // v_add_nc_u32 v1, s4, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 64, 1, 1 }, 0, kUser4 | kTgidX, 0, true, false,
 	};
 
 	// A message to the hardware, which the door does not read: the shader is refused, with the reason in the log.
@@ -399,15 +442,12 @@ int main(int argc, char **argv)
 			0xBF900001u,  // s_sendmsg 1
 			0xBF810000u,  // s_endpgm
 		},
-		table_s2,
-		buffer_uav,
-		{ 64, 1, 1 },
-		64,
-		false,
+		table_s2, buffer_uav, { 64, 1, 1 }, 64, kUser4, 0, false, false,
 	};
 
 	int failures = 0;
-	for (const Shader *s : { &lanes_and_memory, &images, &wave32_vcc_hi, &group_number, &refused })
+	for (const Shader *s : { &lanes_and_memory, &images, &wave32_vcc_hi, &group_number, &wave_place, &unnamed_user,
+	                         &mismatch, &refused })
 		failures += run(*s, folder) ? 0 : 1;
 	std::printf("%s\n", failures ? "door test: FAILED" : "door test: all as expected");
 	return failures ? 1 : 0;
