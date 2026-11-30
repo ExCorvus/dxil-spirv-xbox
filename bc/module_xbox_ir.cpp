@@ -135,14 +135,17 @@ void note_door_result(bool made, const std::string &reason, const std::string &n
 
 // The readings of the first 64 shaders go to a file on this PC, in the weave's own folder: never into the project,
 // for they hold words of the program's own shaders. They are there to find where a shader states its settings.
-std::atomic<int> g_readings_left{ 64 };
+// Up to sixteen shaders of each kind of lane work the code shows (Door::lane_category).
+std::atomic<int> g_readings_left[5] = { { 16 }, { 16 }, { 16 }, { 16 }, { 16 } };
+const char *const kLaneCategories[5] = { "no lane work", "32-lane forms only", "64-lane forms only",
+                                         "both forms", "lane work without either form" };
 
-void note_reading(const std::string &label, const std::string &outcome, const std::string &text)
+void note_reading(int category, const std::string &label, const std::string &outcome, const std::string &text)
 {
 	std::lock_guard<std::mutex> hold(g_door_lock);
 	static bool tried = false;
 	static std::string path;
-	if (g_readings_left.load() <= 0)
+	if (category < 0 || category > 4 || g_readings_left[category].load() <= 0)
 		return;
 	if (!tried)
 	{
@@ -156,16 +159,17 @@ void note_reading(const std::string &label, const std::string &outcome, const st
 		char name[64];
 		snprintf(name, sizeof(name), "\\readings-%lu.txt", static_cast<unsigned long>(_getpid()));
 		path = folder + name;
-		LOGE("xbox door: what it reads of the first 64 shaders goes to %s (on this PC only)\n", path.c_str());
+		LOGE("xbox door: what it reads of up to sixteen shaders of each kind of lane work goes to %s (on this PC only)\n",
+		     path.c_str());
 	}
 	if (path.empty())
 		return;
 	FILE *f = fopen(path.c_str(), "ab");
 	if (!f)
 		return;
-	fprintf(f, "shader %s: %s\n%s\n", label.c_str(), outcome.c_str(), text.c_str());
+	fprintf(f, "shader %s [%s]: %s\n%s\n", label.c_str(), kLaneCategories[category], outcome.c_str(), text.c_str());
 	fclose(f);
-	g_readings_left--;
+	g_readings_left[category]--;
 }
 
 // Scalar register codes of this generation (AMDGPUDisassembler decodeSpecialReg32, before GFX11).
@@ -259,8 +263,9 @@ public:
 	const std::string &reason() const { return why; }
 	const std::string &detail() const { return why_detail; }
 	// What the door reads of the shader and what its code shows, for the readings file (bc/module_xbox_ir.cpp,
-	// note_reading).
+	// note_reading), and which of the kinds of lane work its code shows (kLaneCategories).
 	std::string reading() const;
+	int lane_category() const;
 	std::string where() const
 	{
 		if (!why_has_pc)
@@ -329,17 +334,25 @@ private:
 	bool exec_dynamic = false;
 	bool uses_lds = false;
 	uint32_t lds_bytes = 0;
-	int tgid_reg[3] = { -1, -1, -1 };  // the group number's registers (not placed until the shader's settings are read)
+	// From the shader's setup words (read_setup_words): its user registers, then, as the hardware fills them, the
+	// group number's parts, the group's wave count and place, the scratch offset.
+	uint32_t rsrc2 = 0;
+	unsigned user_sgprs = 0;
+	int tgid_reg[3] = { -1, -1, -1 };
+	int tg_size_reg = -1;
+	int scratch_reg = -1;
+	bool reads_tg_size = false;
 	unsigned thread_id_vgprs = 1;
 	std::array<bool, 128> input_s{};
 	std::array<bool, 256> input_v{};
 
 	bool build_blocks();
-	void wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level) const;
+	void wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level, std::string *which = nullptr) const;
 	bool decide_wave();
 	void register_use(const MInst &ins, std::array<bool, 128> &rs, std::array<bool, 128> &ws,
 	                  std::array<bool, 256> &rv, std::array<bool, 256> &wv) const;
 	bool find_inputs();
+	bool read_setup_words();
 	bool check_inputs();
 	bool named_by_table(unsigned reg) const;
 	Facts entry_facts() const;
@@ -1503,7 +1516,7 @@ void Door::register_use(const MInst &ins, std::array<bool, 128> &rsr, std::array
 // save-exec instructions and the writes of EXEC exist in a 32-lane and a 64-lane form; a 64-bit scalar operation
 // that reads EXEC or VCC as a pair, and any write of exec_hi, belong to 64 lanes. A use of vcc_hi is no sign: a
 // program made for 32 lanes may keep anything in it (FINDINGS 2026-12-01 "the door's first start").
-void Door::wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level) const
+void Door::wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level, std::string *which) const
 {
 	*w32 = 0;
 	*w64 = 0;
@@ -1511,8 +1524,22 @@ void Door::wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level) const
 	auto is_reg = [](const Operand &o, unsigned code) {
 		return (o.kind == OperandKind::kSpecialRegister || o.kind == OperandKind::kSgpr) && o.index == code;
 	};
+	unsigned noted = 0;
+	const MInst *current = nullptr;
+	// Each count also names its instruction (for the readings), up to sixteen.
+	auto count = [&](unsigned *counter, unsigned lanes) {
+		(*counter)++;
+		if (!which || !current || noted >= 16)
+			return;
+		char one[96];
+		snprintf(one, sizeof(one), "%s%s at 0x%x (%u)", which->empty() ? "" : ", ",
+		         current->name ? current->name : isa_format_name(current->format), unsigned(current->pc), lanes);
+		*which += one;
+		noted++;
+	};
 	for (auto &ins : code())
 	{
+		current = &ins;
 		const unsigned op = ins.opcode;
 		const bool scalar = ins.format == WalkFormat::kSop1 || ins.format == WalkFormat::kSop2 ||
 		                    ins.format == WalkFormat::kSopk;
@@ -1520,23 +1547,23 @@ void Door::wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level) const
 		if (ins.format == WalkFormat::kSop1)
 		{
 			if ((op >= 36 && op <= 43) || (op >= 55 && op <= 58))
-				(*w64)++;
+				count(w64, 64);
 			if (op >= 60 && op <= 71)
-				(*w32)++;
+				count(w32, 32);
 			if (dst_exec && (op == 4 || op == 6 || op == 8))
-				(*w64)++;
+				count(w64, 64);
 			if (dst_exec && (op == 3 || op == 5 || op == 7))
-				(*w32)++;
+				count(w32, 32);
 		}
 		if (ins.format == WalkFormat::kSop2 && dst_exec)
 		{
 			if (op == 11 || (op % 2 == 1 && op >= 15 && op <= 29))
-				(*w64)++;
+				count(w64, 64);
 			else if (op == 10 || (op % 2 == 0 && op >= 14 && op <= 28))
-				(*w32)++;
+				count(w32, 32);
 		}
 		if (scalar && ins.has_destination && is_reg(ins.dst, kExecHi))
-			(*w64)++;
+			count(w64, 64);
 		if (ins.format == WalkFormat::kSop1 || ins.format == WalkFormat::kSop2 || ins.format == WalkFormat::kSopc)
 		{
 			for (unsigned i = 0; i < ins.source_count && i < 2; i++)
@@ -1552,7 +1579,7 @@ void Door::wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level) const
 				else
 					wide = i == 0 ? (op == 14 || op == 15 || op == 18 || op == 19) : (op == 18 || op == 19);
 				if (wide)
-					(*w64)++;
+					count(w64, 64);
 			}
 		}
 		if (ins.format == WalkFormat::kVop3 && (op == 0x360 || op == 0x361 || op == 0x365 || op == 0x366 ||
@@ -1570,6 +1597,22 @@ void Door::wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level) const
 		if (ins.format == WalkFormat::kSop1 && op >= 36 && op <= 71)
 			*lane_level = true;
 	}
+}
+
+// The kind of lane work the code shows: 0 none, 1 only 32-lane forms, 2 only 64-lane forms, 3 both, 4 lane work
+// without either form (the readings keep up to sixteen shaders of each kind).
+int Door::lane_category() const
+{
+	unsigned w32 = 0, w64 = 0;
+	bool lane_level = false;
+	wave_evidence(&w32, &w64, &lane_level);
+	if (w32 && w64)
+		return 3;
+	if (w32)
+		return 1;
+	if (w64)
+		return 2;
+	return lane_level ? 4 : 0;
 }
 
 bool Door::decide_wave()
@@ -1726,10 +1769,7 @@ bool Door::find_inputs()
 }
 
 // The registers the program reads before it writes them are what it expects at its start. The module's first table
-// names the registers the root parameters arrive in; v0, v1 and v2 are the thread's number in its group. Any other
-// is one the hardware fills from the shader's own settings (its group's number, among others). Where a shader of
-// the program's states those settings is not known yet (FINDINGS 2026-12-01 "the door's first start": the directory
-// entry of kind 0x7 is the 'DXIL' part's program header, not those settings), so such a program is refused.
+// names the registers the root parameters arrive in; the shader's setup words name the rest (read_setup_words).
 bool Door::named_by_table(unsigned reg) const
 {
 	for (auto &e : in.tables.layout)
@@ -1743,25 +1783,89 @@ bool Door::named_by_table(unsigned reg) const
 	return false;
 }
 
+// The chip's setup words, which the program's compiler keeps right after the record and an eight-byte place, before
+// the code (FINDINGS 2026-12-01 "the shader's setup words"): COMPUTE_PGM_RSRC2 in AMD's public layout, then the thread
+// counts X, Y and Z. Used only when the thread counts equal the ones 'PSV0' declares, the number of user registers
+// equals the record's own (+0x14, upper half), and the group memory they reserve agrees with the record's (+0x4C).
+// RSRC2: bit 0 the scratch offset, bits 1-5 the user registers, bits 7-9 the group number's x, y and z, bit 10 the
+// group's wave count and place, bits 11-12 how many thread numbers beyond x, bits 15-23 the group memory in 512-byte
+// steps. The hardware fills its registers in that order after the user registers: x, y, z, wave count, scratch.
+bool Door::read_setup_words()
+{
+	const auto &m = in.module;
+	auto word = [&](size_t at) -> uint32_t {
+		if (at + 4 > m.size())
+			return 0;
+		return uint32_t(m[at]) | (uint32_t(m[at + 1]) << 8) | (uint32_t(m[at + 2]) << 16) | (uint32_t(m[at + 3]) << 24);
+	};
+	const size_t record = in.program.record_offset;
+	const size_t at = record + 0x78;
+	if (at + 16 > in.program.code_offset || at + 16 > m.size())
+		return refuse("the shader's setup words are not where its compiler keeps them");
+	const uint32_t r2 = word(at), tx = word(at + 4), ty = word(at + 8), tz = word(at + 12);
+	const uint32_t record_user = word(record + 0x14) >> 16;
+	const uint32_t record_lds = word(record + 0x4C);
+	const uint32_t user = (r2 >> 1) & 0x1f;
+	const uint32_t lds = ((r2 >> 15) & 0x1ff) * 512;
+	char detail[192];
+	snprintf(detail, sizeof(detail),
+	         "setup words %08x, threads %u x %u x %u; the record: %u user registers, %u bytes of group memory", r2, tx,
+	         ty, tz, record_user, record_lds);
+	if (tx != threads[0] || ty != threads[1] || tz != threads[2] || user != record_user ||
+	    (lds == 0) != (record_lds == 0) || lds < record_lds)
+		return refuse("the shader's setup words do not hold up against the shader itself", detail);
+	rsrc2 = r2;
+	user_sgprs = user;
+	unsigned next = user;
+	for (int i = 0; i < 3; i++)
+		tgid_reg[i] = (r2 >> (7 + i)) & 1 ? int(next++) : -1;
+	tg_size_reg = (r2 >> 10) & 1 ? int(next++) : -1;
+	scratch_reg = (r2 & 1) ? int(next++) : -1;
+	thread_id_vgprs = 1 + ((r2 >> 11) & 3);
+	lds_bytes = lds;
+	return true;
+}
+
 bool Door::check_inputs()
 {
-	std::string unnamed;
+	for (auto &e : in.tables.layout)
+	{
+		if (e.kind == 4)
+			continue;
+		const unsigned n = e.kind == 0 ? e.count : e.kind == 1 ? 2u : 1u;
+		if (unsigned(e.scalar_register) + n > user_sgprs)
+			return refuse("the module's table names a register past the shader's user registers",
+			              "s" + std::to_string(e.scalar_register));
+	}
+	std::string unnamed_user, other;
 	for (unsigned r = 0; r <= kLastSgpr; r++)
 	{
 		if (!input_s[r] || named_by_table(r))
 			continue;
-		unnamed += unnamed.empty() ? "s" : " s";
-		unnamed += std::to_string(r);
+		if (int(r) == tgid_reg[0] || int(r) == tgid_reg[1] || int(r) == tgid_reg[2])
+			continue;
+		if (int(r) == tg_size_reg)
+		{
+			reads_tg_size = true;
+			continue;
+		}
+		if (int(r) == scratch_reg)
+			return refuse("the program reads its scratch offset (it keeps registers in memory)");
+		std::string &list = r < user_sgprs ? unnamed_user : other;
+		list += list.empty() ? "s" : " s";
+		list += std::to_string(r);
 	}
-	if (!unnamed.empty())
-		return refuse("the program reads a register at its start that the hardware fills from the shader's settings "
-		              "(its group's number or another), and where the shader states its settings is not known yet",
-		              unnamed);
-	thread_id_vgprs = input_v[2] ? 3 : input_v[1] ? 2 : 1;
-	// The memory its group shares: the largest share a group may have on the PC (64 KiB). The program reaches no
-	// further than the share it reserved, which is not larger; how much that is, its settings say.
-	if (uses_lds)
-		lds_bytes = 65536;
+	if (!unnamed_user.empty())
+		return refuse("the program reads a user register its table does not name", unnamed_user);
+	if (!other.empty())
+		return refuse("the program reads a register at its start that its setup words do not give it", other);
+	if (reads_tg_size && !wave)
+		return refuse("the program reads its group's wave count and place, and nothing says how many lanes its wave has");
+	for (unsigned v = thread_id_vgprs; v < 3; v++)
+		if (input_v[v])
+			return refuse("the program reads a thread number its setup words do not give it");
+	if (uses_lds && !lds_bytes)
+		return refuse("the program uses the memory its group shares, which its setup words do not reserve");
 	return true;
 }
 
@@ -2065,6 +2169,19 @@ bool Door::emit_prologue()
 	for (int i = 0; i < 3; i++)
 		if (tgid_reg[i] >= 0 && tgid_reg[i] <= int(kLastSgpr))
 			emit(ctx.construct<StoreInst>(sreg[tgid_reg[i]], dx(DXIL::Op::GroupId, t_i32(), nullptr, { c32(uint32_t(i)) })));
+	// The group's wave count (bits 0-5) and this wave's place in the group (bits 6-11): the hardware forms the waves
+	// from the group's threads in their order, x first.
+	if (reads_tg_size && tg_size_reg >= 0 && tg_size_reg <= int(kLastSgpr) && wave)
+	{
+		const uint32_t total = threads[0] * threads[1] * threads[2];
+		const uint32_t count = (total + wave - 1) / wave;
+		Value *x = dx(DXIL::Op::ThreadIdInGroup, t_i32(), nullptr, { c32(0) });
+		Value *y = dx(DXIL::Op::ThreadIdInGroup, t_i32(), nullptr, { c32(1) });
+		Value *z = dx(DXIL::Op::ThreadIdInGroup, t_i32(), nullptr, { c32(2) });
+		Value *flat = add(x, mul(c32(threads[0]), add(y, mul(c32(threads[1]), z))));
+		Value *place = lshr(flat, c32(wave == 32 ? 5 : 6));
+		emit(ctx.construct<StoreInst>(sreg[tg_size_reg], bor(c32(count & 0x3f), shl(place, c32(6)))));
+	}
 	for (unsigned i = 0; i < thread_id_vgprs && i < 3 && i <= max_vgpr; i++)
 		emit(ctx.construct<StoreInst>(vreg[i], dx(DXIL::Op::ThreadIdInGroup, t_i32(), nullptr, { c32(i) })));
 	return true;
@@ -4619,9 +4736,27 @@ std::string Door::reading() const
 	s += "\n";
 
 	// What the code shows, in its order (a register counts as read at the start when no earlier instruction wrote it).
+	{
+		const size_t at = record + 0x78;
+		if (at + 16 <= m.size())
+		{
+			const uint32_t r2 = word_at(at);
+			snprintf(line, sizeof(line),
+			         "  setup words: RSRC2 %08x (user registers %u, group number x%s y%s z%s, wave count and place %s, "
+			         "scratch %s, thread numbers %u, group memory %u bytes), threads %u x %u x %u; the record: %u user "
+			         "registers, %u bytes of group memory\n",
+			         r2, (r2 >> 1) & 31, (r2 >> 7) & 1 ? "+" : "-", (r2 >> 8) & 1 ? "+" : "-", (r2 >> 9) & 1 ? "+" : "-",
+			         (r2 >> 10) & 1 ? "yes" : "no", (r2 & 1) ? "yes" : "no", 1 + ((r2 >> 11) & 3), ((r2 >> 15) & 0x1ff) * 512,
+			         word_at(at + 4), word_at(at + 8), word_at(at + 12), word_at(record + 0x14) >> 16, word_at(record + 0x4c));
+			s += line;
+		}
+	}
 	unsigned w32 = 0, w64 = 0;
 	bool lane_level = false;
-	wave_evidence(&w32, &w64, &lane_level);
+	std::string which;
+	wave_evidence(&w32, &w64, &lane_level, &which);
+	if (!which.empty())
+		s += "  lane forms: " + which + "\n";
 	std::array<bool, 128> s_written{}, s_listed{};
 	std::array<bool, 256> v_written{};
 	std::array<bool, 3> v_listed{};
@@ -4762,7 +4897,7 @@ bool Door::translate()
 	}
 	max_vgpr = top_vgpr ? std::min(top_vgpr, 256u) - 1 : 0;
 
-	if (!find_inputs() || !check_inputs())
+	if (!find_inputs() || !read_setup_words() || !check_inputs())
 		return false;
 	if (uses_lds)
 	{
@@ -4831,8 +4966,10 @@ Module *parseXboxMachineCode(LLVMContext &context, const void *data, size_t size
 		note_door_result(true, std::string(), std::string(label) + ": " + door.summary());
 	else
 		note_door_result(false, door.reason(), std::string(label) + door.where() + detail);
-	if (g_readings_left.load() > 0)
-		note_reading(label, made ? "made (" + door.summary() + ")" : "not made: " + door.reason() + door.where() + detail,
+	const int category = door.lane_category();
+	if (g_readings_left[category].load() > 0)
+		note_reading(category, label,
+		             made ? "made (" + door.summary() + ")" : "not made: " + door.reason() + door.where() + detail,
 		             door.reading());
 	return made ? module : nullptr;
 }
