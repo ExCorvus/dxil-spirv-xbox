@@ -1,0 +1,4635 @@
+/* Copyright (c) 2026 ExCorvus
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to
+ * the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+// The door: a shader whose container carries the GPU's own machine code (the bytes "NOBC" where LLVM bitcode would
+// be) is read back into the LLVM form the rest of dxil-spirv reads, and leaves as SPIR-V by the same road as every
+// other shader.
+//
+// The machine code is the Windows console GPU's (an RDNA2-class part); the instruction words are read by xbox/shader_isa.*.
+// The meaning of each instruction is the public one (AMD's RDNA ISA guides; LLVM's AMDGPU backend and Mesa's ACO,
+// read for the encodings and for what each instruction does). This file models the wave the way the hardware runs it:
+//
+//   * every scalar and vector register is a variable of its own; the program's own branches are the function's
+//     blocks (they depend on scalar values only, so the whole subgroup takes them together);
+//   * EXEC is a pair of scalar registers like any other; each lane reads its own bit of it. A vector write keeps the
+//     old value in a lane whose bit is clear; a memory write is skipped there; a compare writes the subgroup's ballot
+//     of the lanes whose bit is set;
+//   * the root signature's parameters reach the program through scalar registers, as the module's own first table
+//     says (xbox/shader_program.hpp). The PC root signature the weave makes for the same program names each
+//     parameter p by register space p (descriptor table p: every range from register 0, so place k of the table is
+//     register k of space p; root constants and root buffers: register 0 of space p). A table's address register
+//     holds, here, the byte offset from the table's start, so that the program's own address arithmetic works; a
+//     descriptor the program loads from a table is that table's place, taken as a handle when the program uses it.
+//     The descriptor's words themselves are never read (the heap belongs to the PC library).
+//
+// What this file cannot read yet it refuses, naming the instruction or the fact that is missing; the caller then
+// keeps the shader where it was. Nothing is guessed silently.
+
+#include "module.hpp"
+#include "context.hpp"
+#include "metadata.hpp"
+#include "cast.hpp"
+#include "function.hpp"
+#include "instruction.hpp"
+#include "type.hpp"
+#include "value.hpp"
+#include "logging.hpp"
+
+#include "../dxil.hpp"
+#include "../xbox/door_input.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace LLVMBC
+{
+using namespace xbox_door;
+// The chip's instruction, as the reader decodes it (LLVM's own Instruction is a different thing).
+using MInst = xbox_door::Instruction;
+
+namespace
+{
+// What the door made and what it could not make yet, said in the log (dxil-spirv's errors reach the log of the
+// library that loads it): the first few of each one by one, and the counts with the most frequent causes at 1-4
+// shaders and at every power of two.
+std::mutex g_door_lock;
+std::map<std::string, unsigned> g_door_reasons;
+unsigned g_door_made = 0;
+unsigned g_door_waiting = 0;
+
+void note_door_result(bool made, const std::string &reason, const std::string &name)
+{
+	std::lock_guard<std::mutex> hold(g_door_lock);
+	if (made)
+	{
+		g_door_made++;
+		if (g_door_made <= 8)
+			LOGE("xbox door: a shader of the program made (%s)\n", name.c_str());
+	}
+	else
+	{
+		g_door_waiting++;
+		g_door_reasons[reason]++;
+		if (g_door_waiting <= 24)
+			LOGE("xbox door: a shader of the program (%s) not made yet: %s\n", name.c_str(), reason.c_str());
+	}
+	unsigned seen = g_door_made + g_door_waiting;
+	if (seen <= 4 || (seen & (seen - 1)) == 0)
+	{
+		std::vector<std::pair<unsigned, std::string>> top;
+		for (auto &r : g_door_reasons)
+			top.push_back({ r.second, r.first });
+		std::sort(top.begin(), top.end(), [](const std::pair<unsigned, std::string> &a,
+		                                     const std::pair<unsigned, std::string> &b) { return a.first > b.first; });
+		std::string text;
+		for (size_t i = 0; i < top.size() && i < 10; i++)
+		{
+			char count[16];
+			snprintf(count, sizeof(count), "%u", top[i].first);
+			text += "\n    ";
+			text += count;
+			text += "x ";
+			text += top[i].second;
+		}
+		LOGE("xbox door: %u shaders of the program seen: %u made, %u not made yet%s%s\n", seen, g_door_made,
+		     g_door_waiting, top.empty() ? "" : "; why:", text.c_str());
+	}
+}
+
+// Scalar register codes of this generation (AMDGPUDisassembler decodeSpecialReg32, before GFX11).
+constexpr unsigned kVccLo = 106;
+constexpr unsigned kVccHi = 107;
+constexpr unsigned kM0 = 124;
+constexpr unsigned kNull = 125;
+constexpr unsigned kExecLo = 126;
+constexpr unsigned kExecHi = 127;
+constexpr unsigned kLastSgpr = 105;
+
+// Source codes beyond the inline constants (SIDefines.h): src_vccz, src_execz, src_scc.
+constexpr unsigned kSrcVccz = 251;
+constexpr unsigned kSrcExecz = 252;
+constexpr unsigned kSrcScc = 253;
+constexpr unsigned kDpp16 = 0xFA;
+constexpr unsigned kDpp8 = 0xE9;
+constexpr unsigned kDpp8Fi = 0xEA;
+constexpr unsigned kSdwa = 0xF9;
+
+// What a scalar register holds, as far as resources go. The value variable holds the plain value; for an address
+// kind it holds the byte offset from the start of what the address points at.
+enum class FactKind : uint8_t
+{
+	None,
+	Table,       // a descriptor table's address (root parameter `space`), low half
+	TableHi,
+	SamplerTable,
+	SamplerTableHi,
+	RootBuffer,  // a root buffer's address (root parameter `space`), low half
+	RootBufferHi,
+	Desc,        // word `word` of a descriptor taken from a table; its place is in the register's shadow variable
+	SamplerDesc, // word `word` of a sampler taken from a sampler table; place in the shadow
+	Conflict     // different on different paths
+};
+
+struct Fact
+{
+	FactKind kind = FactKind::None;
+	uint8_t word = 0;
+	uint8_t cls = 0xff;       // for Desc: 0 SRV, 2 CBV, 3 UAV (the second table's classes), 0xff not known
+	uint8_t dwords = 0;       // for Desc: how many words the descriptor has (4 buffer, 8 image), 0 not known
+	uint16_t space = 0;       // root parameter number
+	uint16_t root_reg = 0xffff; // the scalar register the root parameter arrived in
+	bool operator==(const Fact &o) const
+	{
+		return kind == o.kind && word == o.word && cls == o.cls && dwords == o.dwords && space == o.space &&
+		       root_reg == o.root_reg;
+	}
+	bool operator!=(const Fact &o) const { return !(*this == o); }
+};
+
+using Facts = std::array<Fact, 128>;
+
+struct Block
+{
+	size_t first = 0, last = 0;
+	std::vector<int> succ, pred;
+	BasicBlock *bb = nullptr;
+	Facts in_facts;
+	bool facts_known = false;
+	std::array<bool, 128> written_in{};  // scalar registers written on every path to here
+	bool written_known = false;
+};
+
+struct RangeKey
+{
+	uint8_t cls;
+	uint8_t kind;
+	uint8_t comp;
+	uint32_t space;
+	uint32_t lower;
+	uint32_t size;
+	bool operator<(const RangeKey &o) const
+	{
+		return std::tie(cls, kind, comp, space, lower, size) < std::tie(o.cls, o.kind, o.comp, o.space, o.lower, o.size);
+	}
+};
+
+class Door
+{
+public:
+	Door(LLVMContext &context_, Module &module_, const DoorInput &in_)
+	    : ctx(context_), mod(module_), in(in_)
+	{
+	}
+
+	bool translate();
+	// Why the shader was not made (the same text for the same cause, so that causes can be counted), and where in
+	// the program it stopped.
+	const std::string &reason() const { return why; }
+	std::string where() const
+	{
+		if (!why_has_pc)
+			return std::string();
+		char text[32];
+		snprintf(text, sizeof(text), " at pc 0x%x", unsigned(why_pc));
+		return text;
+	}
+	// What the door read about a shader it made.
+	std::string summary() const
+	{
+		char text[160];
+		snprintf(text, sizeof(text), "%u instructions, %u x %u x %u threads, wave %u, %u user registers%s%s",
+		         unsigned(code().size()), threads[0], threads[1], threads[2], wave, user_sgprs,
+		         exec_dynamic ? ", lane masks written" : "", uses_lds ? ", group memory" : "");
+		return text;
+	}
+
+private:
+	LLVMContext &ctx;
+	Module &mod;
+	const DoorInput &in;
+	std::string why;
+	uint32_t why_pc = 0;
+	bool why_has_pc = false;
+	uint64_t tween = 0;
+	uint64_t md_tween = 0;
+	uint32_t threads[3] = { 0, 0, 0 };
+
+	const std::vector<MInst> &code() const { return in.shader.instructions; }
+
+	bool refuse(const std::string &text)
+	{
+		if (why.empty())
+			why = text;
+		return false;
+	}
+	bool refuse_at(const MInst &ins, const char *text)
+	{
+		if (!why.empty())
+			return false;
+		char name[96];
+		if (ins.name)
+			snprintf(name, sizeof(name), " (%s)", ins.name);
+		else
+			snprintf(name, sizeof(name), " (%s opcode %u)", isa_format_name(ins.format), unsigned(ins.opcode));
+		why_pc = ins.pc;
+		why_has_pc = true;
+		return refuse(std::string(text) + name);
+	}
+
+	// ---------------------------------------------------------------------------------------------- analysis
+	std::vector<Block> blocks;
+	std::vector<int> block_of;  // instruction index -> block
+	unsigned wave = 0;          // 32 or 64; 0 = the program does not depend on it
+	bool exec_dynamic = false;
+	bool uses_lds = false;
+	uint32_t lds_bytes = 0;
+	int tgid_reg[3] = { -1, -1, -1 };
+	unsigned user_sgprs = 0;
+	unsigned thread_id_vgprs = 1;
+	bool hardware_words = false;
+	uint32_t rsrc1 = 0, rsrc2 = 0;
+	std::array<bool, 128> input_s{};
+	std::array<bool, 256> input_v{};
+
+	bool build_blocks();
+	bool decide_wave();
+	void register_use(const MInst &ins, std::array<bool, 128> &rs, std::array<bool, 128> &ws,
+	                  std::array<bool, 256> &rv, std::array<bool, 256> &wv) const;
+	bool find_inputs();
+	bool read_hardware_words();
+	Facts entry_facts() const;
+	void transfer(const MInst &ins, Facts &f) const;
+	bool run_facts();
+	const ModuleResourceEntry *second_table_entry(unsigned root_reg, uint32_t offset_words, uint8_t arrival) const;
+	uint8_t table_class(unsigned root_reg, uint32_t offset_bytes, uint8_t *dwords) const;
+
+	// ---------------------------------------------------------------------------------------------- emission
+	Function *func = nullptr;
+	BasicBlock *entry = nullptr;
+	BasicBlock *cur = nullptr;
+	Vector<BasicBlock *> all_bbs;
+	std::array<AllocaInst *, 128> sreg{};
+	std::array<AllocaInst *, 106> shadow{};
+	std::array<AllocaInst *, 256> vreg{};
+	AllocaInst *scc = nullptr;
+	Value *lane = nullptr;
+	Value *active_cache = nullptr;
+	GlobalVariable *lds = nullptr;
+	uint32_t lds_words = 0;   // the words of the memory the group shares, as the program reserves it
+	bool lds_spare = false;   // one word more lies behind them, for accesses outside the share
+	Facts facts;  // the facts before the instruction being emitted
+	std::map<RangeKey, uint32_t> ranges;
+	Vector<MDOperand *> srv_nodes, uav_nodes, cbv_nodes, sampler_nodes;
+	std::map<std::pair<unsigned, Type *>, Function *> dx_functions;
+	std::map<std::string, Function *> xbox_functions;
+	unsigned max_vgpr = 0;
+
+	Type *t_void() { return Type::getVoidTy(ctx); }
+	Type *t_i1() { return Type::getInt1Ty(ctx); }
+	Type *t_i32() { return Type::getInt32Ty(ctx); }
+	Type *t_i64() { return Type::getInt64Ty(ctx); }
+	Type *t_f32() { return Type::getFloatTy(ctx); }
+	Type *t_handle() { return PointerType::get(Type::getVoidTy(ctx), 0); }
+	Type *t_v4(Type *t) { return VectorType::get(4, t); }
+	Type *t_v2(Type *t) { return VectorType::get(2, t); }
+
+	ConstantInt *c32(uint32_t v) { return ConstantInt::get(t_i32(), v); }
+	ConstantInt *c64(uint64_t v) { return ConstantInt::get(t_i64(), v); }
+	ConstantInt *cb(bool v) { return ConstantInt::get(t_i1(), v ? 1 : 0); }
+	Constant *cf(float v)
+	{
+		uint32_t bits;
+		memcpy(&bits, &v, 4);
+		return ConstantFP::get(t_f32(), bits);
+	}
+
+	template <typename T>
+	T *emit(T *inst)
+	{
+		inst->set_tween_id(++tween);
+		cur->add_instruction(inst);
+		return inst;
+	}
+
+	Value *bin(Instruction::BinaryOps op, Value *a, Value *b)
+	{
+		return emit(ctx.construct<BinaryOperator>(a, b, op));
+	}
+	Value *add(Value *a, Value *b) { return bin(Instruction::Add, a, b); }
+	Value *sub(Value *a, Value *b) { return bin(Instruction::Sub, a, b); }
+	Value *mul(Value *a, Value *b) { return bin(Instruction::Mul, a, b); }
+	Value *band(Value *a, Value *b) { return bin(Instruction::And, a, b); }
+	Value *bor(Value *a, Value *b) { return bin(Instruction::Or, a, b); }
+	Value *bxor(Value *a, Value *b) { return bin(Instruction::Xor, a, b); }
+	Value *shl(Value *a, Value *b) { return bin(Instruction::Shl, a, b); }
+	Value *lshr(Value *a, Value *b) { return bin(Instruction::LShr, a, b); }
+	Value *ashr(Value *a, Value *b) { return bin(Instruction::AShr, a, b); }
+	Value *bnot(Value *a) { return bxor(a, a->getType() == t_i64() ? (Value *)c64(~0ull) : (Value *)c32(~0u)); }
+	Value *icmp(Instruction::Predicate p, Value *a, Value *b) { return emit(ctx.construct<ICmpInst>(p, a, b)); }
+	Value *fcmp(Instruction::Predicate p, Value *a, Value *b) { return emit(ctx.construct<FCmpInst>(p, a, b)); }
+	Value *sel(Value *c, Value *t, Value *f) { return emit(ctx.construct<SelectInst>(t, f, c)); }
+	Value *conv(Instruction::CastOps op, Type *t, Value *v) { return emit(ctx.construct<CastInst>(t, v, op)); }
+	Value *as_f(Value *v) { return conv(Instruction::BitCast, t_f32(), v); }
+	Value *as_i(Value *v) { return conv(Instruction::BitCast, t_i32(), v); }
+	Value *zext(Value *v) { return conv(Instruction::ZExt, t_i32(), v); }
+	Value *zext64(Value *v) { return conv(Instruction::ZExt, t_i64(), v); }
+	Value *sext64(Value *v) { return conv(Instruction::SExt, t_i64(), v); }
+	Value *trunc32(Value *v) { return conv(Instruction::Trunc, t_i32(), v); }
+	Value *nz(Value *v) { return icmp(Instruction::ICMP_NE, v, v->getType() == t_i64() ? (Value *)c64(0) : (Value *)c32(0)); }
+	Value *b_and(Value *a, Value *b) { return bin(Instruction::And, a, b); }
+	Value *b_or(Value *a, Value *b) { return bin(Instruction::Or, a, b); }
+	Value *b_not(Value *a) { return bin(Instruction::Xor, a, cb(true)); }
+	Value *pair64(Value *lo, Value *hi) { return bor(zext64(lo), shl(zext64(hi), c64(32))); }
+	Value *lo32(Value *v) { return trunc32(v); }
+	Value *hi32(Value *v) { return trunc32(lshr(v, c64(32))); }
+	Value *extract(Value *agg, unsigned i, Type *t)
+	{
+		return emit(ctx.construct<ExtractValueInst>(t, agg, Vector<unsigned>{ i }));
+	}
+
+	Value *dx(DXIL::Op op, Type *ret, Type *overload, Vector<Value *> args);
+	Value *xbox(const char *name, Type *ret, Vector<Value *> args);
+
+	// registers
+	Value *rs(unsigned code);
+	void ws(unsigned code, Value *v);
+	Value *rs64(unsigned code) { return pair64(rs(code), rs(code + 1)); }
+	void ws64(unsigned code, Value *v)
+	{
+		ws(code, lo32(v));
+		ws(code + 1, hi32(v));
+	}
+	Value *rv(unsigned i);
+	void wv(unsigned i, Value *v);
+	void wv_raw(unsigned i, Value *v);
+	Value *read_shadow(unsigned code);
+	void write_shadow(unsigned code, Value *v);
+	Value *get_scc();
+	void set_scc(Value *b);
+	Value *active();
+	Value *lane_bit(Value *lo, Value *hi);
+	Value *mask_bit(const Operand &mask);
+	Value *ballot(Value *cond_i1);
+	void write_mask(unsigned code, Value *cond_i1);
+	void guard_begin(BasicBlock **cont);
+	void guard_end(BasicBlock *cont);
+
+	// operands
+	bool src_value(const Operand &op, Value **out, bool wide = false);
+	Value *src(const Operand &op);
+	Value *src64(const Operand &op);
+
+	// resources
+	uint32_t range(DXIL::ResourceType cls, DXIL::ResourceKind kind, uint32_t space, uint32_t lower, uint32_t size,
+	               DXIL::ComponentType comp = DXIL::ComponentType::F32);
+	Value *handle(DXIL::ResourceType cls, uint32_t range_index, Value *index);
+	Value *cbuffer_word(Value *h, Value *byte_offset);
+	bool descriptor_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls,
+	                       DXIL::ResourceKind kind, Value **h, DXIL::ResourceType *cls_out, Value **base_offset,
+	                       DXIL::ComponentType comp = DXIL::ComponentType::F32);
+	bool sampler_handle(const MInst &ins, unsigned first_reg, Value **h);
+
+	// the memory the group shares
+	Value *lds_pointer(Value *byte, Value **inside);
+	Value *lds_load(Value *byte);
+	void lds_store(Value *byte, Value *v);
+
+	// emission
+	bool emit_prologue();
+	bool emit_block(Block &b);
+	bool emit_instruction(const MInst &ins, size_t index);
+	bool emit_sop2(const MInst &ins);
+	bool emit_sop1(const MInst &ins);
+	bool emit_sopc(const MInst &ins);
+	bool emit_sopk(const MInst &ins);
+	bool emit_sopp(const MInst &ins);
+	bool emit_smem(const MInst &ins);
+	bool emit_vop(const MInst &ins);
+	bool emit_ds(const MInst &ins);
+	bool emit_mubuf(const MInst &ins, bool typed_format, uint32_t mtbuf_format);
+	bool emit_mimg(const MInst &ins);
+	bool valu(const MInst &ins, unsigned op3, Value *s[3], const Operand ops[3], unsigned dst, bool sdst_valid,
+	          unsigned sdst, bool vop3);
+	bool emit_metadata();
+};
+
+// ---------------------------------------------------------------------------------------------------- calls
+
+Value *Door::dx(DXIL::Op op, Type *ret, Type *overload, Vector<Value *> args)
+{
+	auto key = std::make_pair(unsigned(op), overload);
+	Function *f = dx_functions[key];
+	if (!f)
+	{
+		Vector<Type *> types;
+		types.push_back(t_i32());
+		for (auto *a : args)
+			types.push_back(a->getType());
+		auto *ft = ctx.construct<FunctionType>(ctx, ret, types);
+		f = ctx.construct<Function>(ft, ++tween, mod);
+		mod.add_value_name(tween, "dx.op.intrinsic");
+		dx_functions[key] = f;
+	}
+	args.insert(args.begin(), c32(uint32_t(op)));
+	return emit(ctx.construct<CallInst>(f->getFunctionType(), f, std::move(args)));
+}
+
+Value *Door::xbox(const char *name, Type *ret, Vector<Value *> args)
+{
+	Function *&f = xbox_functions[name];
+	args.insert(args.begin(), c32(0));
+	if (!f)
+	{
+		Vector<Type *> types;
+		for (auto *a : args)
+			types.push_back(a->getType());
+		auto *ft = ctx.construct<FunctionType>(ctx, ret, types);
+		f = ctx.construct<Function>(ft, ++tween, mod);
+		mod.add_value_name(tween, name);
+	}
+	return emit(ctx.construct<CallInst>(f->getFunctionType(), f, std::move(args)));
+}
+
+// ---------------------------------------------------------------------------------------------------- registers
+
+Value *Door::rs(unsigned code)
+{
+	if (code == kNull)
+		return c32(0);
+	if (code >= 128 || !sreg[code])
+		return c32(0);
+	return emit(ctx.construct<LoadInst>(t_i32(), sreg[code]));
+}
+
+void Door::ws(unsigned code, Value *v)
+{
+	if (code >= 128 || code == kNull || !sreg[code])
+		return;
+	if (wave == 32 && code == kExecHi)
+		v = c32(0);
+	emit(ctx.construct<StoreInst>(sreg[code], v));
+	if (code == kExecLo || code == kExecHi)
+		active_cache = nullptr;
+}
+
+Value *Door::read_shadow(unsigned code)
+{
+	if (code > kLastSgpr || !shadow[code])
+		return c32(0);
+	return emit(ctx.construct<LoadInst>(t_i32(), shadow[code]));
+}
+
+void Door::write_shadow(unsigned code, Value *v)
+{
+	if (code > kLastSgpr || !shadow[code])
+		return;
+	emit(ctx.construct<StoreInst>(shadow[code], v));
+}
+
+Value *Door::rv(unsigned i)
+{
+	if (i >= 256 || !vreg[i])
+		return c32(0);
+	return emit(ctx.construct<LoadInst>(t_i32(), vreg[i]));
+}
+
+void Door::wv_raw(unsigned i, Value *v)
+{
+	if (i >= 256 || !vreg[i])
+		return;
+	emit(ctx.construct<StoreInst>(vreg[i], v));
+}
+
+void Door::wv(unsigned i, Value *v)
+{
+	if (i >= 256 || !vreg[i])
+		return;
+	if (exec_dynamic)
+		v = sel(active(), v, rv(i));
+	wv_raw(i, v);
+}
+
+Value *Door::get_scc() { return nz(emit(ctx.construct<LoadInst>(t_i32(), scc))); }
+void Door::set_scc(Value *b) { emit(ctx.construct<StoreInst>(scc, zext(b))); }
+
+Value *Door::lane_bit(Value *lo, Value *hi)
+{
+	Value *word = lo;
+	if (wave != 32)
+		word = sel(icmp(Instruction::ICMP_ULT, lane, c32(32)), lo, hi);
+	Value *bit = band(lshr(word, band(lane, c32(31))), c32(1));
+	return nz(bit);
+}
+
+Value *Door::active()
+{
+	if (!exec_dynamic)
+		return cb(true);
+	if (!active_cache)
+		active_cache = lane_bit(rs(kExecLo), rs(kExecHi));
+	return active_cache;
+}
+
+Value *Door::mask_bit(const Operand &mask)
+{
+	if (mask.kind == OperandKind::kInline || mask.kind == OperandKind::kLiteral)
+	{
+		uint32_t v = mask.value;
+		uint32_t hi = (mask.kind == OperandKind::kInline && (int32_t)v < 0) ? ~0u : 0u;
+		return lane_bit(c32(v), c32(hi));
+	}
+	return lane_bit(rs(mask.index), wave == 32 ? c32(0) : rs(mask.index + 1));
+}
+
+Value *Door::ballot(Value *cond_i1)
+{
+	Value *c = cond_i1;
+	if (exec_dynamic)
+		c = b_and(c, active());
+	return xbox("xbox.Ballot64", t_v2(t_i32()), { zext(c) });
+}
+
+void Door::write_mask(unsigned code, Value *cond_i1)
+{
+	Value *b = ballot(cond_i1);
+	ws(code, extract(b, 0, t_i32()));
+	if (wave != 32)
+		ws(code + 1, extract(b, 1, t_i32()));
+}
+
+void Door::guard_begin(BasicBlock **cont)
+{
+	if (!exec_dynamic)
+	{
+		*cont = nullptr;
+		return;
+	}
+	Value *c = active();
+	auto *then_bb = ctx.construct<BasicBlock>(ctx);
+	auto *cont_bb = ctx.construct<BasicBlock>(ctx);
+	all_bbs.push_back(then_bb);
+	all_bbs.push_back(cont_bb);
+	cur->add_successor(then_bb);
+	cur->add_successor(cont_bb);
+	emit(ctx.construct<BranchInst>(then_bb, cont_bb, c));
+	cur = then_bb;
+	*cont = cont_bb;
+}
+
+void Door::guard_end(BasicBlock *cont)
+{
+	if (!cont)
+		return;
+	cur->add_successor(cont);
+	emit(ctx.construct<BranchInst>(cont));
+	cur = cont;
+	active_cache = nullptr;
+}
+
+// ---------------------------------------------------------------------------------------------------- operands
+
+bool Door::src_value(const Operand &op, Value **out, bool wide)
+{
+	switch (op.kind)
+	{
+	case OperandKind::kSgpr:
+		*out = wide ? rs64(op.index) : rs(op.index);
+		return true;
+	case OperandKind::kSpecialRegister:
+		if (op.index == kVccLo || op.index == kVccHi || op.index == kM0 || op.index == kNull || op.index == kExecLo ||
+		    op.index == kExecHi)
+		{
+			*out = wide ? rs64(op.index) : rs(op.index);
+			return true;
+		}
+		return refuse("a scalar register this door does not carry (" + std::to_string(op.index) + ")");
+	case OperandKind::kVgpr:
+		*out = wide ? pair64(rv(op.index), rv(op.index + 1)) : rv(op.index);
+		return true;
+	case OperandKind::kLiteral:
+		if (!op.value_known)
+			return refuse("a constant word that is missing");
+		*out = wide ? (Value *)c64(op.value) : (Value *)c32(op.value);
+		return true;
+	case OperandKind::kInline:
+		if (op.index == kSrcScc)
+		{
+			*out = zext(get_scc());
+			if (wide)
+				*out = zext64(*out);
+			return true;
+		}
+		if (op.index == kSrcVccz || op.index == kSrcExecz)
+		{
+			unsigned base = op.index == kSrcVccz ? kVccLo : kExecLo;
+			Value *z = wave == 32 ? icmp(Instruction::ICMP_EQ, rs(base), c32(0))
+			                      : icmp(Instruction::ICMP_EQ, bor(rs(base), rs(base + 1)), c32(0));
+			*out = zext(z);
+			if (wide)
+				*out = zext64(*out);
+			return true;
+		}
+		if (!op.value_known)
+			return refuse("an inline constant this door does not name (code " + std::to_string(op.index) + ")");
+		if (wide)
+		{
+			if (op.index >= 240 && op.index <= 248)
+			{
+				// 64-bit operations take the float constants as doubles.
+				static const uint64_t doubles[9] = { 0x3FE0000000000000ull, 0xBFE0000000000000ull,
+				                                     0x3FF0000000000000ull, 0xBFF0000000000000ull,
+				                                     0x4000000000000000ull, 0xC000000000000000ull,
+				                                     0x4010000000000000ull, 0xC010000000000000ull,
+				                                     0x3FC45F306DC9C882ull };
+				*out = c64(doubles[op.index - 240]);
+			}
+			else
+				*out = c64(uint64_t(int64_t(int32_t(op.value))));
+		}
+		else
+			*out = c32(op.value);
+		return true;
+	default:
+		return refuse("an operand of a kind this door does not read");
+	}
+}
+
+Value *Door::src(const Operand &op)
+{
+	Value *v = nullptr;
+	if (!src_value(op, &v, false))
+		return nullptr;
+	return v;
+}
+
+Value *Door::src64(const Operand &op)
+{
+	Value *v = nullptr;
+	if (!src_value(op, &v, true))
+		return nullptr;
+	return v;
+}
+
+// ---------------------------------------------------------------------------------------------------- resources
+
+uint32_t Door::range(DXIL::ResourceType cls, DXIL::ResourceKind kind, uint32_t space, uint32_t lower, uint32_t size,
+                     DXIL::ComponentType comp)
+{
+	RangeKey key = { uint8_t(cls), uint8_t(kind), uint8_t(comp), space, lower, size };
+	auto it = ranges.find(key);
+	if (it != ranges.end())
+		return it->second;
+
+	auto meta_u = [&](uint32_t v) -> MDOperand * {
+		return ctx.construct<ConstantAsMetadata>(&mod, c32(v));
+	};
+	auto meta_null = [&]() -> MDOperand * { return ctx.construct<MDOperand>(&mod, MetadataKind::None); };
+	auto node = [&](Vector<MDOperand *> ops) -> MDNode * {
+		auto *n = ctx.construct<MDNode>(&mod, std::move(ops));
+		n->set_tween_id(++md_tween);
+		mod.add_unnamed_metadata(n);
+		return n;
+	};
+	auto name = [&]() -> MDOperand * { return ctx.construct<MDString>(&mod, ""); };
+
+	Vector<MDOperand *> *list = nullptr;
+	MDNode *n = nullptr;
+	uint32_t index = 0;
+	bool buffer = kind == DXIL::ResourceKind::RawBuffer || kind == DXIL::ResourceKind::StructuredBuffer;
+	switch (cls)
+	{
+	case DXIL::ResourceType::SRV:
+		list = &srv_nodes;
+		index = uint32_t(list->size());
+		n = node({ meta_u(index), meta_null(), name(), meta_u(space), meta_u(lower), meta_u(size), meta_u(uint32_t(kind)),
+		           meta_null(),
+		           buffer ? node({ meta_u(1), meta_u(0) }) : node({ meta_u(0), meta_u(uint32_t(comp)) }) });
+		break;
+	case DXIL::ResourceType::UAV:
+		list = &uav_nodes;
+		index = uint32_t(list->size());
+		n = node({ meta_u(index), meta_null(), name(), meta_u(space), meta_u(lower), meta_u(size), meta_u(uint32_t(kind)),
+		           meta_u(0), meta_u(0), meta_u(0),
+		           buffer ? node({ meta_u(1), meta_u(0) }) : node({ meta_u(0), meta_u(uint32_t(comp)) }) });
+		break;
+	case DXIL::ResourceType::CBV:
+		list = &cbv_nodes;
+		index = uint32_t(list->size());
+		n = node({ meta_u(index), meta_null(), name(), meta_u(space), meta_u(lower), meta_u(size), meta_u(65536) });
+		break;
+	case DXIL::ResourceType::Sampler:
+		list = &sampler_nodes;
+		index = uint32_t(list->size());
+		n = node({ meta_u(index), meta_null(), name(), meta_u(space), meta_u(lower), meta_u(size) });
+		break;
+	}
+	list->push_back(n);
+	ranges[key] = index;
+	return index;
+}
+
+Value *Door::handle(DXIL::ResourceType cls, uint32_t range_index, Value *index)
+{
+	return dx(DXIL::Op::CreateHandle, t_handle(), nullptr, { c32(uint32_t(cls)), c32(range_index), index, cb(false) });
+}
+
+// One 32-bit word of a constant buffer at a byte offset (a whole word; the program reads constants by words).
+Value *Door::cbuffer_word(Value *h, Value *byte_offset)
+{
+	Value *element = lshr(byte_offset, c32(4));
+	Value *row = dx(DXIL::Op::CBufferLoadLegacy, t_v4(t_i32()), t_v4(t_i32()), { h, element });
+	Value *comp = band(lshr(byte_offset, c32(2)), c32(3));
+	if (auto *k = dyn_cast<ConstantInt>(comp))
+		return extract(row, unsigned(k->getUniqueInteger().getZExtValue()), t_i32());
+	Value *x = extract(row, 0, t_i32());
+	Value *y = extract(row, 1, t_i32());
+	Value *z = extract(row, 2, t_i32());
+	Value *w = extract(row, 3, t_i32());
+	Value *xy = sel(icmp(Instruction::ICMP_EQ, comp, c32(0)), x, y);
+	Value *zw = sel(icmp(Instruction::ICMP_EQ, comp, c32(2)), z, w);
+	return sel(icmp(Instruction::ICMP_ULT, comp, c32(2)), xy, zw);
+}
+
+const ModuleResourceEntry *Door::second_table_entry(unsigned root_reg, uint32_t offset_words, uint8_t arrival) const
+{
+	for (auto &r : in.tables.resources)
+		if (r.arrival == arrival && r.scalar_register == root_reg && r.offset_words == offset_words)
+			return &r;
+	return nullptr;
+}
+
+// The class of the descriptor at a table place, from the shader's own second table: the entry for that place, or,
+// when no entry names the place, the one class every entry of that table shares.
+uint8_t Door::table_class(unsigned root_reg, uint32_t offset_bytes, uint8_t *dwords) const
+{
+	*dwords = 0;
+	if (auto *r = second_table_entry(root_reg, offset_bytes / 4, 3))
+	{
+		*dwords = r->descriptor_words;
+		return r->resource_class;
+	}
+	uint8_t cls = 0xff;
+	bool one = true;
+	uint8_t words = 0;
+	for (auto &r : in.tables.resources)
+	{
+		if (r.arrival != 3 || r.scalar_register != root_reg || r.resource_class == 1)
+			continue;
+		if (cls == 0xff)
+		{
+			cls = r.resource_class;
+			words = r.descriptor_words;
+		}
+		else if (cls != r.resource_class)
+			one = false;
+	}
+	if (!one)
+		return 0xff;
+	*dwords = words;
+	return cls;
+}
+
+// The descriptor in scalar registers first_reg.. as a PC handle. `want_cls` is the class the instruction itself
+// asks for (-1: whatever the table says; 3: a write, which only a writable descriptor takes). A buffer descriptor
+// the program built from a root buffer's address becomes that root buffer, with the address's byte offset in
+// *base_offset. A class that neither the shader's table nor the instruction settles is not guessed.
+bool Door::descriptor_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls,
+                             DXIL::ResourceKind kind, Value **h, DXIL::ResourceType *cls_out, Value **base_offset,
+                             DXIL::ComponentType comp)
+{
+	*base_offset = c32(0);
+	if (first_reg + words - 1 > kLastSgpr)
+		return refuse_at(ins, "a descriptor in registers past the ordinary ones");
+	const Fact &f0 = facts[first_reg];
+	if (f0.kind == FactKind::RootBuffer)
+	{
+		// word 0 holds the root buffer's address: the program put the descriptor together itself.
+		auto *entry = second_table_entry(f0.root_reg, 0, 1);
+		uint8_t cls = entry ? entry->resource_class : 0xff;
+		if (cls == 0xff)
+		{
+			if (want_cls != 3)
+				return refuse_at(ins, "a root buffer whose class the shader's table does not say");
+			cls = 3;
+		}
+		DXIL::ResourceType t = cls == 2 ? DXIL::ResourceType::CBV : cls == 3 ? DXIL::ResourceType::UAV :
+		                                                                       DXIL::ResourceType::SRV;
+		if (t == DXIL::ResourceType::CBV && kind != DXIL::ResourceKind::CBuffer)
+			kind = DXIL::ResourceKind::CBuffer;
+		if (t != DXIL::ResourceType::CBV && kind == DXIL::ResourceKind::CBuffer)
+			kind = DXIL::ResourceKind::RawBuffer;
+		uint32_t r = range(t, kind, f0.space, 0, 1);
+		*h = handle(t, r, c32(0));
+		*cls_out = t;
+		*base_offset = rs(first_reg);
+		return true;
+	}
+	if (f0.kind != FactKind::Desc || f0.word != 0)
+	{
+		if (f0.kind == FactKind::Conflict)
+			return refuse_at(ins, "a descriptor that differs on the paths that reach its use");
+		return refuse_at(ins, "a descriptor the door cannot trace to a table place");
+	}
+	for (unsigned i = 1; i < words; i++)
+	{
+		const Fact &fi = facts[first_reg + i];
+		if (fi.kind != FactKind::Desc || fi.word != i || fi.space != f0.space || fi.root_reg != f0.root_reg)
+			return refuse_at(ins, "a descriptor whose words do not come from one table place");
+	}
+	uint8_t cls = f0.cls;
+	if (cls == 0xff)
+	{
+		if (want_cls != 3)
+			return refuse_at(ins, "a descriptor whose class (read-only, writable or constants) the shader's table "
+			                      "does not say");
+		cls = 3;
+	}
+	else if (want_cls == 3 && cls != 3)
+		return refuse_at(ins, "a write through a descriptor the shader declares read-only");
+	DXIL::ResourceType t = cls == 2 ? DXIL::ResourceType::CBV : cls == 3 ? DXIL::ResourceType::UAV :
+	                                                                       DXIL::ResourceType::SRV;
+	if (cls == 1)
+		return refuse_at(ins, "a sampler used as a resource");
+	if (t == DXIL::ResourceType::CBV)
+		kind = DXIL::ResourceKind::CBuffer;
+	else if (kind == DXIL::ResourceKind::CBuffer)
+		kind = DXIL::ResourceKind::RawBuffer;
+	uint32_t r = range(t, kind, f0.space, 0, ~0u, kind == DXIL::ResourceKind::RawBuffer ? DXIL::ComponentType::U32 : comp);
+	*h = handle(t, r, read_shadow(first_reg));
+	*cls_out = t;
+	return true;
+}
+
+bool Door::sampler_handle(const MInst &ins, unsigned first_reg, Value **h)
+{
+	if (first_reg + 3 > kLastSgpr)
+		return refuse_at(ins, "a sampler in registers past the ordinary ones");
+	const Fact &f0 = facts[first_reg];
+	if (f0.kind != FactKind::SamplerDesc || f0.word != 0)
+	{
+		if (f0.kind == FactKind::Conflict)
+			return refuse_at(ins, "a sampler that differs on the paths that reach its use");
+		return refuse_at(ins, "a sampler that comes from no sampler table (built in the code, or fixed)");
+	}
+	uint32_t r = range(DXIL::ResourceType::Sampler, DXIL::ResourceKind::Sampler, f0.space, 0, ~0u);
+	*h = handle(DXIL::ResourceType::Sampler, r, read_shadow(first_reg));
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------------------- analysis
+
+static int32_t sext16(uint32_t v) { return int32_t(int16_t(uint16_t(v))); }
+
+static bool is_branch(const MInst &ins)
+{
+	return ins.format == WalkFormat::kSopp && (ins.opcode == 2 || (ins.opcode >= 4 && ins.opcode <= 9));
+}
+
+static bool is_end(const MInst &ins)
+{
+	return ins.format == WalkFormat::kSopp && (ins.opcode == 1 || ins.opcode == 27 || ins.opcode == 30);
+}
+
+// Whether source i of the vector compare k (VOPC numbering) is 64 bits wide: the double and the 64-bit integer
+// compares. The class test of a double takes its mask as 32 bits; the 16-bit compares between them are narrow.
+static bool vopc_source_is_64(unsigned k, unsigned i)
+{
+	unsigned b = k & ~0x10u;
+	if (b == 0xa8)
+		return i == 0;
+	return (b >= 0x20 && b <= 0x2f) || (b >= 0xa0 && b <= 0xa7) || (b >= 0xe0 && b <= 0xe7);
+}
+
+// How many registers a group-memory instruction takes from data0 and data1 and writes from vdst. An instruction the
+// door does not read counts as using none; it is refused, by its name, when it is emitted.
+static void ds_data_use(unsigned op, unsigned *d0, unsigned *d1, unsigned *out)
+{
+	*d0 = *d1 = *out = 0;
+	switch (op)
+	{
+	case 0x36: case 0x39: case 0x3a: case 0x3b: case 0x3c: *out = 1; return;  // reads
+	case 0x76: case 0x37: case 0x38: *out = 2; return;
+	case 0xfe: *out = 3; return;
+	case 0xff: case 0x77: case 0x78: *out = 4; return;
+	case 0x0d: case 0x1e: case 0x1f: *d0 = 1; return;  // writes
+	case 0x4d: *d0 = 2; return;
+	case 0xde: *d0 = 3; return;
+	case 0xdf: *d0 = 4; return;
+	case 0x0e: case 0x0f: *d0 = 1; *d1 = 1; return;
+	case 0x4e: case 0x4f: *d0 = 2; *d1 = 2; return;
+	case 0x35: case 0xb2: case 0xb3: *d0 = 1; *out = 1; return;  // lane exchanges
+	default: break;
+	}
+	if (op <= 0x13 || op == 0x15)
+	{
+		// atomics without a result; mskor and the compare-stores take two values
+		*d0 = op == 0x14 ? 0 : 1;
+		*d1 = (op == 0x0c || op == 0x10 || op == 0x11) ? 1 : 0;
+		return;
+	}
+	if (op >= 0x20 && op <= 0x34)
+	{
+		// atomics with a result
+		*d0 = 1;
+		*d1 = (op == 0x2c || op == 0x2e || op == 0x2f || op == 0x30 || op == 0x31) ? 1 : 0;
+		*out = (op == 0x2e || op == 0x2f) ? 2 : 1;
+	}
+}
+
+// How many registers of vdata a buffer instruction uses: -1 it writes them (a load), 1 it reads them (a store), 0 it
+// reads them and may give back the value before (an atomic).
+static int buffer_data_use(bool mtbuf, unsigned op, unsigned *n)
+{
+	*n = 0;
+	if (mtbuf)
+	{
+		*n = (op & 3) + 1;
+		return (op & 4) ? 1 : -1;
+	}
+	if (op <= 7 || (op >= 0x80 && op <= 0x87))
+	{
+		*n = (op & 3) + 1;
+		return (op & 4) ? 1 : -1;
+	}
+	switch (op)
+	{
+	case 0x08: case 0x09: case 0x0a: case 0x0b: case 0x0c: *n = 1; return -1;
+	case 0x0d: *n = 2; return -1;
+	case 0x0e: *n = 4; return -1;
+	case 0x0f: *n = 3; return -1;
+	case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x1c: *n = 1; return 1;
+	case 0x1d: *n = 2; return 1;
+	case 0x1e: *n = 4; return 1;
+	case 0x1f: *n = 3; return 1;
+	case 0x27: *n = 1; return 1;
+	default: break;
+	}
+	if (op >= 0x20 && op <= 0x26)
+	{
+		*n = 1;
+		return -1;
+	}
+	if (op >= 0x30 && op <= 0x40)
+	{
+		*n = (op == 0x31 || op == 0x3e) ? 2 : 1;
+		return 0;
+	}
+	if (op >= 0x50 && op <= 0x60)
+	{
+		*n = (op == 0x51 || op == 0x5e) ? 4 : 2;
+		return 0;
+	}
+	return -1;
+}
+
+// The image kinds by the instruction's dim field: 1D, 2D, 3D, cube, 1D array, 2D array, 2D multisampled, 2D
+// multisampled array. How many address registers the place takes (coordinates, then the layer, then the sample),
+// and how many each derivative takes.
+static const unsigned kImageCoords[8] = { 1, 2, 3, 3, 2, 3, 3, 4 };
+static const unsigned kImageGradients[8] = { 1, 2, 3, 3, 1, 2, 2, 2 };
+
+static bool mimg_takes_sampler(unsigned op)
+{
+	return (op >= 0x20 && op <= 0x6f) || (op >= 0xa0 && op <= 0xef && op != 0xe6 && op != 0xe7);
+}
+
+// How many address registers an image instruction reads, in the hardware's order: [offset][bias][z-compare]
+// [derivatives][place][level or clamp]. 0 for an instruction the door does not read (refused at emission).
+static unsigned mimg_address_count(const MInst &ins)
+{
+	const unsigned op = ins.opcode, dim = ins.mimg.dim & 7;
+	unsigned n = kImageCoords[dim];
+	if (op <= 0x1f)
+	{
+		if (op == 0x0e)
+			return 1;  // the level whose size is asked
+		if (op == 0x01 || op == 0x04 || op == 0x05 || op == 0x09 || op == 0x0b)
+			n++;  // the level
+		return n;
+	}
+	if (op >= 0x20 && op <= 0x5f)
+	{
+		const unsigned form = op & 7;
+		if (op & 0x10)
+			n++;
+		if (form == 5 || form == 6)
+			n++;
+		if (op & 8)
+			n++;
+		if (op <= 0x3f && (form == 2 || form == 3))
+			n += 2 * kImageGradients[dim];
+		if (form == 1 || form == 3 || form == 4 || form == 6)
+			n++;
+		return n;
+	}
+	if (op == 0x60 || op == 0x80)
+		return n;
+	if (op >= 0x68 && op <= 0x6f)
+	{
+		n += 2 * kImageGradients[dim];
+		n += ((op >> 2) & 1) + ((op >> 1) & 1) + (op & 1);  // offset, z-compare, clamp
+		return n;
+	}
+	return 0;
+}
+
+bool Door::build_blocks()
+{
+	auto &c = code();
+	if (c.empty())
+		return refuse("the program has no instructions");
+	std::map<uint32_t, size_t> at;
+	for (size_t i = 0; i < c.size(); i++)
+		at[c[i].pc] = i;
+	std::vector<bool> leader(c.size(), false);
+	leader[0] = true;
+	std::vector<int> target(c.size(), -1);
+	for (size_t i = 0; i < c.size(); i++)
+	{
+		auto &ins = c[i];
+		if (ins.format == WalkFormat::kSop1 && (ins.opcode == 32 || ins.opcode == 33 || ins.opcode == 34))
+			return refuse_at(ins, "a jump to an address held in registers");
+		if (ins.format == WalkFormat::kSopk && ins.opcode == 22)
+			return refuse_at(ins, "a call");
+		if (ins.format == WalkFormat::kSopp && ins.opcode >= 23 && ins.opcode <= 26)
+			return refuse_at(ins, "a debugger branch");
+		if (is_branch(ins))
+		{
+			int64_t dest = int64_t(ins.pc) + 4 + int64_t(sext16(ins.immediate)) * 4;
+			auto it = at.find(uint32_t(dest));
+			if (dest < 0 || it == at.end())
+				return refuse_at(ins, "a branch to a place that is no instruction of the program");
+			target[i] = int(it->second);
+			leader[it->second] = true;
+			if (i + 1 < c.size())
+				leader[i + 1] = true;
+		}
+		else if (is_end(ins) && i + 1 < c.size())
+			leader[i + 1] = true;
+	}
+	block_of.assign(c.size(), -1);
+	for (size_t i = 0; i < c.size(); i++)
+	{
+		if (leader[i])
+		{
+			Block b;
+			b.first = i;
+			blocks.push_back(b);
+		}
+		blocks.back().last = i;
+		block_of[i] = int(blocks.size() - 1);
+	}
+	for (size_t bi = 0; bi < blocks.size(); bi++)
+	{
+		auto &b = blocks[bi];
+		auto &ins = c[b.last];
+		bool fall = true;
+		if (is_branch(ins))
+		{
+			b.succ.push_back(block_of[target[b.last]]);
+			fall = ins.opcode != 2;
+		}
+		else if (is_end(ins))
+			fall = false;
+		if (fall)
+		{
+			if (bi + 1 >= blocks.size())
+				return refuse("the program runs past its last instruction");
+			b.succ.push_back(int(bi + 1));
+		}
+	}
+	for (size_t bi = 0; bi < blocks.size(); bi++)
+		for (int s : blocks[bi].succ)
+			blocks[s].pred.push_back(int(bi));
+	return true;
+}
+
+// Which registers an instruction reads and writes. Only the scalar side has to be exact (it decides which values
+// the program expects at its start); for the vector side v0..v2 matter.
+void Door::register_use(const MInst &ins, std::array<bool, 128> &rsr, std::array<bool, 128> &wsr,
+                        std::array<bool, 256> &rvr, std::array<bool, 256> &wvr) const
+{
+	auto r_s = [&](unsigned code, unsigned n) {
+		for (unsigned i = 0; i < n; i++)
+			if (code + i < 128)
+				rsr[code + i] = true;
+	};
+	auto w_s = [&](unsigned code, unsigned n) {
+		for (unsigned i = 0; i < n; i++)
+			if (code + i < 128)
+				wsr[code + i] = true;
+	};
+	auto r_v = [&](unsigned idx, unsigned n) {
+		for (unsigned i = 0; i < n; i++)
+			if (idx + i < 256)
+				rvr[idx + i] = true;
+	};
+	auto w_v = [&](unsigned idx, unsigned n) {
+		for (unsigned i = 0; i < n; i++)
+			if (idx + i < 256)
+				wvr[idx + i] = true;
+	};
+	auto r_op = [&](const Operand &o, unsigned n) {
+		if (o.kind == OperandKind::kSgpr || o.kind == OperandKind::kSpecialRegister)
+			r_s(o.index, n);
+		else if (o.kind == OperandKind::kVgpr)
+			r_v(o.index, n);
+	};
+	const unsigned mask_regs = wave == 32 ? 1 : 2;
+	switch (ins.format)
+	{
+	case WalkFormat::kSop2:
+	{
+		static const std::array<uint8_t, 55> wide = [] {
+			std::array<uint8_t, 55> w{};
+			for (int o : { 11, 15, 17, 19, 21, 23, 25, 27, 29 })
+				w[o] = 3;  // dst, src0, src1 64-bit
+			for (int o : { 31, 33, 35, 41, 42 })
+				w[o] = 1 | 4;  // dst and src0 64-bit
+			w[37] = 4;  // dst 64-bit
+			return w;
+		}();
+		uint8_t m = ins.opcode < wide.size() ? wide[ins.opcode] : 0;
+		bool d64 = (m & 4) || (m == 3);
+		r_op(ins.src[0], (m & 1) ? 2 : 1);
+		r_op(ins.src[1], (m & 2) ? 2 : 1);
+		w_s(ins.dst.index, d64 ? 2 : 1);
+		break;
+	}
+	case WalkFormat::kSop1:
+	{
+		unsigned op = ins.opcode;
+		bool s64 = (op % 2 == 0 && op >= 4 && op <= 30) || (op >= 36 && op <= 47 && op != 44 && op != 46) ||
+		           (op >= 55 && op <= 58) || op == 45 || op == 47 || op == 49;
+		bool d64 = s64 && !(op == 14 || op == 16 || op == 18 || op == 20 || op == 22 || op == 24);
+		if (op == 59)
+			d64 = true;
+		if (op == 31)
+		{
+			w_s(ins.dst.index, 2);  // s_getpc_b64 reads nothing
+			break;
+		}
+		if (op == 28 || op == 30)
+		{
+			r_s(ins.dst.index, 2);
+			r_op(ins.src[0], 1);
+			w_s(ins.dst.index, 2);
+			break;
+		}
+		if (op == 27 || op == 29)
+		{
+			r_s(ins.dst.index, 1);
+			r_op(ins.src[0], 1);
+			w_s(ins.dst.index, 1);
+			break;
+		}
+		r_op(ins.src[0], s64 ? 2 : 1);
+		if ((op >= 36 && op <= 43) || (op >= 55 && op <= 58))
+		{
+			r_s(kExecLo, 2);
+			w_s(kExecLo, 2);
+		}
+		if (op >= 60 && op <= 71)
+		{
+			r_s(kExecLo, 1);
+			w_s(kExecLo, 1);
+		}
+		w_s(ins.dst.index, d64 ? 2 : 1);
+		break;
+	}
+	case WalkFormat::kSopc:
+	{
+		unsigned op = ins.opcode;
+		r_op(ins.src[0], (op == 14 || op == 15 || op == 18 || op == 19) ? 2 : 1);
+		r_op(ins.src[1], (op == 18 || op == 19) ? 2 : 1);
+		break;
+	}
+	case WalkFormat::kSopk:
+		if ((ins.opcode >= 3 && ins.opcode <= 16))
+			r_s(ins.dst.index, 1);
+		if (ins.opcode == 0 || ins.opcode == 2 || ins.opcode == 15 || ins.opcode == 16 || ins.opcode == 18)
+			w_s(ins.dst.index, 1);
+		break;
+	case WalkFormat::kSopp:
+		if (ins.opcode == 6 || ins.opcode == 7)
+			r_s(kVccLo, mask_regs);
+		if (ins.opcode == 8 || ins.opcode == 9)
+			r_s(kExecLo, mask_regs);
+		break;
+	case WalkFormat::kSmem:
+	{
+		unsigned op = ins.opcode;
+		unsigned n = 0;
+		bool buffer = op >= 8 && op <= 12;
+		if (op <= 4)
+			n = 1u << op;
+		else if (buffer)
+			n = 1u << (op - 8);
+		r_s(ins.smem.sbase * 2, buffer ? 4 : 2);
+		if (ins.smem.soffset != kNull)
+			r_s(ins.smem.soffset, 1);
+		w_s(ins.smem.sdst, n);
+		break;
+	}
+	case WalkFormat::kVop1:
+	case WalkFormat::kVop2:
+	case WalkFormat::kVopc:
+	case WalkFormat::kVop3:
+	case WalkFormat::kVop3p:
+	{
+		for (unsigned i = 0; i < ins.source_count; i++)
+		{
+			const Operand &o = ins.src[i];
+			// 64-bit sources: the double, 64-bit integer and 64-bit shift instructions.
+			unsigned n = 1;
+			unsigned op3 = ins.format == WalkFormat::kVop1 ? 0x180 + ins.opcode :
+			               ins.format == WalkFormat::kVop2 ? 0x100 + ins.opcode :
+			                                                 ins.opcode;
+			if (ins.format == WalkFormat::kVopc || (ins.format == WalkFormat::kVop3 && op3 < 0x100))
+			{
+				unsigned k = op3 & 0xff;
+				if (vopc_source_is_64(k, i))
+					n = 2;
+			}
+			if (ins.format == WalkFormat::kVop3 && (op3 == 0x2ff || op3 == 0x300 || op3 == 0x301) && i == 1)
+				n = 2;
+			if (ins.format == WalkFormat::kVop3 && (op3 == 0x176 || op3 == 0x177) && i == 2)
+				n = 2;
+			if (ins.format == WalkFormat::kVop3 && (op3 == 0x101 || (op3 >= 0x128 && op3 <= 0x12a)) && i == 2)
+				n = mask_regs;
+			r_op(o, n);
+		}
+		if (ins.format == WalkFormat::kVop2 && (ins.opcode == 1 || (ins.opcode >= 0x28 && ins.opcode <= 0x2a)))
+			r_s(kVccLo, mask_regs);
+		if (ins.format == WalkFormat::kVop2 && ins.opcode >= 0x28 && ins.opcode <= 0x2a)
+			w_s(kVccLo, mask_regs);
+		if (ins.format == WalkFormat::kVopc)
+		{
+			if ((ins.opcode & 0x10) != 0)
+				w_s(kExecLo, mask_regs);
+			else
+				w_s(kVccLo, mask_regs);
+		}
+		if (ins.format == WalkFormat::kVop3 && ins.opcode < 0x100)
+		{
+			if ((ins.opcode & 0x10) != 0)
+				w_s(kExecLo, mask_regs);
+			else
+				w_s(ins.dst.index, mask_regs);
+		}
+		else if (ins.has_destination)
+		{
+			if (ins.dst.kind == OperandKind::kSgpr || ins.dst.kind == OperandKind::kSpecialRegister)
+				w_s(ins.dst.index, 1);
+			else
+				w_v(ins.dst.index, 1);
+		}
+		if (ins.format == WalkFormat::kVop3 && ins.vop3.has_scalar_result)
+			w_s(ins.vop3.scalar_result, mask_regs);
+		// Instructions whose first or second source field is followed by a DPP or SDWA word read src0 from it.
+		if ((ins.format == WalkFormat::kVop1 || ins.format == WalkFormat::kVop2 || ins.format == WalkFormat::kVopc) &&
+		    ins.src[0].kind == OperandKind::kInline && ins.has_constant_word)
+		{
+			unsigned code0 = ins.src[0].index;
+			if (code0 == kDpp16 || code0 == kDpp8 || code0 == kDpp8Fi)
+				r_v(ins.constant_word & 0xff, 1);
+			else if (code0 == kSdwa)
+			{
+				if ((ins.constant_word >> 23) & 1)
+					r_s(ins.constant_word & 0xff, 1);
+				else
+					r_v(ins.constant_word & 0xff, 1);
+			}
+		}
+		break;
+	}
+	case WalkFormat::kDs:
+	{
+		unsigned d0 = 0, d1 = 0, out = 0;
+		ds_data_use(ins.opcode, &d0, &d1, &out);
+		if (ins.opcode != 0x35)
+			r_v(ins.ds.addr, 1);  // the swizzle has no address
+		r_v(ins.ds.data0, d0);
+		r_v(ins.ds.data1, d1);
+		w_v(ins.ds.vdst, out);
+		break;
+	}
+	case WalkFormat::kMubuf:
+	case WalkFormat::kMtbuf:
+	{
+		const bool mt = ins.format == WalkFormat::kMtbuf;
+		const unsigned srsrc = mt ? ins.mtbuf.srsrc : ins.mubuf.srsrc;
+		const unsigned soffset = mt ? ins.mtbuf.soffset : ins.mubuf.soffset;
+		const bool offen = mt ? ins.mtbuf.offen : ins.mubuf.offen;
+		const bool idxen = mt ? ins.mtbuf.idxen : ins.mubuf.idxen;
+		const bool glc = mt ? ins.mtbuf.glc : ins.mubuf.glc;
+		const unsigned vaddr = mt ? ins.mtbuf.vaddr : ins.mubuf.vaddr;
+		const unsigned vdata = mt ? ins.mtbuf.vdata : ins.mubuf.vdata;
+		if (!mt && (ins.opcode == 0x71 || ins.opcode == 0x72))
+			break;  // cache invalidations
+		r_s(srsrc * 4, 4);
+		if (soffset != kNull && soffset < 128)
+			r_s(soffset, 1);
+		r_v(vaddr, (offen ? 1u : 0u) + (idxen ? 1u : 0u));
+		unsigned n = 0;
+		int dir = buffer_data_use(mt, ins.opcode, &n);
+		if (dir < 0)
+			w_v(vdata, n);
+		else if (dir > 0)
+			r_v(vdata, n);
+		else
+		{
+			r_v(vdata, n);  // an atomic: its data, and the value before when glc asks for it
+			if (glc)
+				w_v(vdata, 1);
+		}
+		break;
+	}
+	case WalkFormat::kMimg:
+	{
+		const unsigned op = ins.opcode;
+		r_s(ins.mimg.srsrc * 4, ins.mimg.r128 ? 4 : 8);
+		if (mimg_takes_sampler(op))
+			r_s(ins.mimg.ssamp * 4, 4);
+		const unsigned na = mimg_address_count(ins);
+		for (unsigned k = 0; k < na; k++)
+		{
+			if (ins.mimg.nsa == 0 || k == 0)
+				r_v(ins.mimg.vaddr + k, 1);
+			else if ((k - 1) / 4 < ins.address_word_count)
+				r_v((ins.address_words[(k - 1) / 4] >> (8 * ((k - 1) % 4))) & 0xff, 1);
+		}
+		unsigned components = 0;
+		for (unsigned c = 0; c < 4; c++)
+			components += (ins.mimg.dmask >> c) & 1;
+		if (op >= 0x40 && op <= 0x5f)
+			components = 4;  // a gather returns four values whatever the mask
+		if (op >= 0x08 && op <= 0x0b)
+			r_v(ins.mimg.vdata, components);
+		else if (op >= 0x0f && op <= 0x1f)
+		{
+			r_v(ins.mimg.vdata, op == 0x10 || op == 0x1d ? 2 : 1);
+			if (ins.mimg.glc)
+				w_v(ins.mimg.vdata, 1);
+		}
+		else
+			w_v(ins.mimg.vdata, components);
+		break;
+	}
+	case WalkFormat::kFlat:
+		r_v(ins.flat.vaddr, 2);
+		if (ins.flat.saddr != kNull && ins.flat.saddr < 128 && ins.flat.saddr != 0x7f)
+			r_s(ins.flat.saddr, 2);
+		r_v(ins.flat.vdata, 4);
+		w_v(ins.flat.vdst, 4);
+		break;
+	default:
+		break;
+	}
+}
+
+bool Door::decide_wave()
+{
+	unsigned w32 = 0, w64 = 0;
+	bool lane_level = false;
+	for (auto &ins : code())
+	{
+		if (ins.format == WalkFormat::kSop1)
+		{
+			unsigned op = ins.opcode;
+			if ((op >= 36 && op <= 43) || (op >= 55 && op <= 58))
+				w64++;
+			if (op >= 60 && op <= 71)
+				w32++;
+			if ((op == 4 || op == 6 || op == 8) && ins.has_destination && ins.dst.index == kExecLo)
+				w64++;
+			if ((op == 3 || op == 5 || op == 7) && ins.has_destination && ins.dst.index == kExecLo)
+				w32++;
+		}
+		if (ins.format == WalkFormat::kSop2 && ins.has_destination && ins.dst.index == kExecLo)
+		{
+			if (ins.opcode % 2 == 1 && ins.opcode >= 15 && ins.opcode <= 29)
+				w64++;
+			else if (ins.opcode % 2 == 0 && ins.opcode >= 14 && ins.opcode <= 28)
+				w32++;
+		}
+		for (unsigned i = 0; i < ins.source_count; i++)
+			if (ins.src[i].kind == OperandKind::kSpecialRegister && (ins.src[i].index == kExecHi || ins.src[i].index == kVccHi))
+				w64++;
+		if (ins.has_destination && (ins.dst.index == kExecHi || ins.dst.index == kVccHi) &&
+		    (ins.dst.kind == OperandKind::kSpecialRegister))
+			w64++;
+		if (ins.format == WalkFormat::kVop3 && (ins.opcode == 0x360 || ins.opcode == 0x361 || ins.opcode == 0x365 ||
+		                                        ins.opcode == 0x366 || ins.opcode == 0x377 || ins.opcode == 0x378))
+			lane_level = true;
+		if (ins.format == WalkFormat::kDs && (ins.opcode == 0x35 || ins.opcode == 0xb2 || ins.opcode == 0xb3))
+			lane_level = true;
+		if (ins.has_constant_word && ins.src[0].kind == OperandKind::kInline &&
+		    (ins.src[0].index == kDpp16 || ins.src[0].index == kDpp8 || ins.src[0].index == kDpp8Fi))
+			lane_level = true;
+		if (ins.format == WalkFormat::kVopc || (ins.format == WalkFormat::kVop3 && ins.opcode < 0x100))
+			lane_level = true;
+		if (ins.format == WalkFormat::kVop1 && ins.opcode == 2)
+			lane_level = true;
+		if (ins.format == WalkFormat::kSop1 && (ins.opcode >= 36 && ins.opcode <= 71))
+			lane_level = true;
+	}
+	if (w32 && w64)
+		return refuse("the program uses both 32-lane and 64-lane forms of its lane masks");
+	if (w64)
+		wave = 64;
+	else if (w32)
+		wave = 32;
+	else if (in.wave_lanes_min == in.wave_lanes_max && (in.wave_lanes_min == 32 || in.wave_lanes_min == 64))
+		wave = in.wave_lanes_min;
+	else if (lane_level)
+		return refuse("the program works lane by lane, and nothing says whether its wave has 32 or 64 lanes");
+	else
+		wave = 0;
+	if (wave && in.wave_lanes_min && in.wave_lanes_max && (wave < in.wave_lanes_min || wave > in.wave_lanes_max))
+		return refuse("the program's lane masks and its declared wave size disagree");
+	return true;
+}
+
+bool Door::find_inputs()
+{
+	// A forward pass: the scalar registers written on every path to each block. A register read before that is
+	// a value the program expects at its start.
+	for (auto &b : blocks)
+	{
+		b.written_known = false;
+		b.written_in.fill(false);
+	}
+	blocks[0].written_known = true;
+	bool changed = true;
+	std::vector<std::array<bool, 128>> out(blocks.size());
+	for (auto &o : out)
+		o.fill(true);
+	while (changed)
+	{
+		changed = false;
+		for (size_t bi = 0; bi < blocks.size(); bi++)
+		{
+			auto &b = blocks[bi];
+			std::array<bool, 128> w{};
+			if (bi == 0)
+				w.fill(false);
+			else
+			{
+				bool any = false;
+				w.fill(true);
+				for (int p : b.pred)
+				{
+					any = true;
+					for (int r = 0; r < 128; r++)
+						w[r] = w[r] && out[p][r];
+				}
+				if (!any)
+					w.fill(false);
+			}
+			b.written_in = w;
+			for (size_t i = b.first; i <= b.last; i++)
+			{
+				std::array<bool, 128> rs{}, ws{};
+				std::array<bool, 256> rv{}, wvv{};
+				register_use(code()[i], rs, ws, rv, wvv);
+				for (int r = 0; r < 128; r++)
+					if (ws[r])
+						w[r] = true;
+			}
+			if (w != out[bi])
+			{
+				out[bi] = w;
+				changed = true;
+			}
+		}
+	}
+	input_s.fill(false);
+	input_v.fill(false);
+	std::vector<std::array<bool, 256>> vout(blocks.size());
+	// The vector side, the same way.
+	for (auto &o : vout)
+		o.fill(true);
+	changed = true;
+	std::vector<std::array<bool, 256>> vin(blocks.size());
+	while (changed)
+	{
+		changed = false;
+		for (size_t bi = 0; bi < blocks.size(); bi++)
+		{
+			auto &b = blocks[bi];
+			std::array<bool, 256> w{};
+			if (bi != 0)
+			{
+				bool any = false;
+				w.fill(true);
+				for (int p : b.pred)
+				{
+					any = true;
+					for (int r = 0; r < 256; r++)
+						w[r] = w[r] && vout[p][r];
+				}
+				if (!any)
+					w.fill(false);
+			}
+			vin[bi] = w;
+			for (size_t i = b.first; i <= b.last; i++)
+			{
+				std::array<bool, 128> rs{}, ws{};
+				std::array<bool, 256> rv{}, wvv{};
+				register_use(code()[i], rs, ws, rv, wvv);
+				for (int r = 0; r < 256; r++)
+					if (wvv[r])
+						w[r] = true;
+			}
+			if (w != vout[bi])
+			{
+				vout[bi] = w;
+				changed = true;
+			}
+		}
+	}
+	for (size_t bi = 0; bi < blocks.size(); bi++)
+	{
+		auto &b = blocks[bi];
+		std::array<bool, 128> w = b.written_in;
+		std::array<bool, 256> wv = vin[bi];
+		for (size_t i = b.first; i <= b.last; i++)
+		{
+			std::array<bool, 128> rs{}, ws{};
+			std::array<bool, 256> rv{}, wvv{};
+			register_use(code()[i], rs, ws, rv, wvv);
+			for (int r = 0; r < 128; r++)
+				if (rs[r] && !w[r])
+					input_s[r] = true;
+			for (int r = 0; r < 256; r++)
+				if (rv[r] && !wv[r])
+					input_v[r] = true;
+			for (int r = 0; r < 128; r++)
+				if (ws[r])
+					w[r] = true;
+			for (int r = 0; r < 256; r++)
+				if (wvv[r])
+					wv[r] = true;
+		}
+	}
+	return true;
+}
+
+// The directory entry of kind 0x7, read as the compute program's hardware words: RSRC1, RSRC2, RSRC3 and the
+// thread counts X, Y, Z (AMD's register reference for this generation: COMPUTE_PGM_RSRC1/2/3, COMPUTE_NUM_THREAD_*).
+// Not established as fact; it is used only when it agrees with everything the shader shows by itself.
+bool Door::read_hardware_words()
+{
+	auto &w = in.words_7;
+	char text[256];
+	auto words_text = [&]() {
+		std::string t;
+		for (size_t i = 0; i < w.size(); i++)
+		{
+			char one[16];
+			snprintf(one, sizeof(one), "%s%08x", i ? " " : "", w[i]);
+			t += one;
+		}
+		return t;
+	};
+	if (w.size() < 6)
+	{
+		snprintf(text, sizeof(text), "the directory entry of kind 0x7 has %u words, not the hardware words read here",
+		         unsigned(w.size()));
+		return refuse(text);
+	}
+	if (in.has_threads && ((w[3] & 0xffff) != in.threads[0] || (w[4] & 0xffff) != in.threads[1] ||
+	                       (w[5] & 0xffff) != in.threads[2]))
+	{
+		snprintf(text, sizeof(text),
+		         "the directory entry of kind 0x7 does not read as the hardware words (its thread counts are not the "
+		         "%u x %u x %u the shader declares; words %s)",
+		         in.threads[0], in.threads[1], in.threads[2], words_text().c_str());
+		return refuse(text);
+	}
+	rsrc1 = w[0];
+	rsrc2 = w[1];
+	user_sgprs = (rsrc2 >> 1) & 0x1f;
+	unsigned next = user_sgprs;
+	for (int i = 0; i < 3; i++)
+		tgid_reg[i] = (rsrc2 >> (7 + i)) & 1 ? int(next++) : -1;
+	bool tg_size = (rsrc2 >> 10) & 1;
+	int tg_size_reg = tg_size ? int(next++) : -1;
+	bool scratch = rsrc2 & 1;
+	int scratch_reg = scratch ? int(next++) : -1;
+	thread_id_vgprs = 1 + ((rsrc2 >> 11) & 3);
+	lds_bytes = ((rsrc2 >> 15) & 0x1ff) * 512;
+
+	// Every register the program reads before writing must be one the hardware words give it.
+	unsigned table_top = 0;
+	for (auto &e : in.tables.layout)
+	{
+		if (e.kind == 4)
+			continue;
+		unsigned n = e.kind == 0 ? e.count : e.kind == 1 ? 2u : 1u;
+		table_top = std::max(table_top, unsigned(e.scalar_register) + n);
+	}
+	if (table_top > user_sgprs)
+	{
+		snprintf(text, sizeof(text),
+		         "the module's table names registers up to s%u, past the %u user registers of the hardware words "
+		         "(words %s)",
+		         table_top - 1, user_sgprs, words_text().c_str());
+		return refuse(text);
+	}
+	for (unsigned r = 0; r <= kLastSgpr; r++)
+	{
+		if (!input_s[r])
+			continue;
+		if (int(r) == tgid_reg[0] || int(r) == tgid_reg[1] || int(r) == tgid_reg[2])
+			continue;
+		if (int(r) == tg_size_reg)
+			return refuse("the program reads its thread group's size register");
+		if (int(r) == scratch_reg)
+			return refuse("the program reads its scratch offset (it spills registers to memory)");
+		bool named = false;
+		for (auto &e : in.tables.layout)
+		{
+			if (e.kind == 4)
+				continue;
+			unsigned n = e.kind == 0 ? e.count : e.kind == 1 ? 2u : 1u;
+			if (r >= e.scalar_register && r < unsigned(e.scalar_register) + n)
+				named = true;
+		}
+		if (!named)
+		{
+			snprintf(text, sizeof(text),
+			         "the program reads s%u at its start, which neither the module's table nor the hardware words "
+			         "name (%u user registers; words %s)",
+			         r, user_sgprs, words_text().c_str());
+			return refuse(text);
+		}
+	}
+	for (unsigned v = thread_id_vgprs; v < 3; v++)
+		if (input_v[v])
+			return refuse("the program reads a thread number the hardware words do not give it");
+	hardware_words = true;
+	return true;
+}
+
+Facts Door::entry_facts() const
+{
+	Facts f;
+	for (auto &e : in.tables.layout)
+	{
+		unsigned r = e.scalar_register;
+		if (r > kLastSgpr)
+			continue;
+		Fact x;
+		x.space = e.fixed_index;
+		x.root_reg = uint16_t(r);
+		switch (e.kind)
+		{
+		case 1:
+			x.kind = FactKind::RootBuffer;
+			f[r] = x;
+			if (r + 1 <= kLastSgpr)
+			{
+				x.kind = FactKind::RootBufferHi;
+				f[r + 1] = x;
+			}
+			break;
+		case 3:
+			x.kind = FactKind::Table;
+			f[r] = x;
+			break;
+		case 6:
+			x.kind = FactKind::SamplerTable;
+			f[r] = x;
+			break;
+		default:
+			break;
+		}
+	}
+	return f;
+}
+
+// How an instruction changes what the scalar registers hold. Mirrors the emission; anything not listed makes the
+// written registers plain values.
+void Door::transfer(const MInst &ins, Facts &f) const
+{
+	auto fact_of = [&](const Operand &o) -> Fact {
+		if (o.kind == OperandKind::kSgpr && o.index <= kLastSgpr)
+			return f[o.index];
+		return Fact();
+	};
+	auto is_addr = [](FactKind k) {
+		return k == FactKind::Table || k == FactKind::SamplerTable || k == FactKind::RootBuffer;
+	};
+	auto is_hi = [](FactKind k) {
+		return k == FactKind::TableHi || k == FactKind::SamplerTableHi || k == FactKind::RootBufferHi;
+	};
+	auto set = [&](unsigned code, const Fact &x) {
+		if (code <= kLastSgpr)
+			f[code] = x;
+	};
+	std::array<bool, 128> rs{}, ws{};
+	std::array<bool, 256> rv{}, wv{};
+	register_use(ins, rs, ws, rv, wv);
+
+	if (ins.format == WalkFormat::kSop1 && (ins.opcode == 3 || ins.opcode == 4))
+	{
+		unsigned n = ins.opcode == 4 ? 2 : 1;
+		for (unsigned i = 0; i < n; i++)
+		{
+			Operand o = ins.src[0];
+			if (o.kind == OperandKind::kSgpr)
+				o.index += i;
+			set(ins.dst.index + i, fact_of(o));
+		}
+		return;
+	}
+	if (ins.format == WalkFormat::kSop2)
+	{
+		Fact a = fact_of(ins.src[0]), b = fact_of(ins.src[1]);
+		unsigned op = ins.opcode;
+		Fact out;
+		if ((op == 0 || op == 2) && is_addr(a.kind) && b.kind == FactKind::None)
+			out = a;
+		else if ((op == 0 || op == 2) && is_addr(b.kind) && a.kind == FactKind::None)
+			out = b;
+		else if ((op == 1 || op == 3) && is_addr(a.kind) && b.kind == FactKind::None)
+			out = a;
+		else if ((op == 4 || op == 5) && is_hi(a.kind) && b.kind == FactKind::None)
+			out = a;
+		else if (op == 4 && is_hi(b.kind) && a.kind == FactKind::None)
+			out = b;
+		else if ((op == 14 || op == 16 || op == 39) && is_hi(a.kind) && b.kind == FactKind::None)
+			out = a;  // masking or extending the upper half keeps it the address's upper half
+		else if (op == 10 && a == b)
+			out = a;
+		else if (op == 10)
+			out.kind = (a.kind == FactKind::None && b.kind == FactKind::None) ? FactKind::None : FactKind::Conflict;
+		for (unsigned r = 0; r < 128; r++)
+			if (ws[r])
+				set(r, Fact());
+		set(ins.dst.index, out);
+		return;
+	}
+	if (ins.format == WalkFormat::kSmem)
+	{
+		unsigned op = ins.opcode;
+		unsigned n = op <= 4 ? (1u << op) : (op >= 8 && op <= 12) ? (1u << (op - 8)) : 0;
+		Fact base = f[ins.smem.sbase * 2 <= kLastSgpr ? ins.smem.sbase * 2 : 0];
+		for (unsigned i = 0; i < n; i++)
+		{
+			Fact x;
+			if (op <= 4 && base.kind == FactKind::Table)
+			{
+				uint32_t imm = ins.smem.offset & 0x1fffff;
+				uint8_t dwords = 0;
+				x.kind = FactKind::Desc;
+				x.space = base.space;
+				x.root_reg = base.root_reg;
+				x.word = uint8_t(((imm & 31) / 4) + i);
+				x.cls = table_class(base.root_reg, imm & ~31u, &dwords);
+				x.dwords = dwords;
+				// A load of more than one descriptor: the words of the next place restart at 0.
+				if (x.word >= 8)
+				{
+					x.word = uint8_t(x.word & 7);
+					x.cls = table_class(base.root_reg, (imm & ~31u) + 32 * (((imm & 31) / 4 + i) / 8), &dwords);
+					x.dwords = dwords;
+				}
+			}
+			else if (op <= 4 && base.kind == FactKind::SamplerTable)
+			{
+				uint32_t imm = ins.smem.offset & 0x1fffff;
+				x.kind = FactKind::SamplerDesc;
+				x.space = base.space;
+				x.root_reg = base.root_reg;
+				x.word = uint8_t((((imm & 15) / 4) + i) & 3);
+			}
+			set(ins.smem.sdst + i, x);
+		}
+		return;
+	}
+	if (ins.format == WalkFormat::kSop1 && (ins.opcode == 5 || ins.opcode == 6))
+	{
+		// s_cmov: the register keeps one of two values.
+		unsigned n = ins.opcode == 6 ? 2 : 1;
+		for (unsigned i = 0; i < n; i++)
+		{
+			Operand o = ins.src[0];
+			if (o.kind == OperandKind::kSgpr)
+				o.index += i;
+			Fact a = fact_of(o);
+			if (ins.dst.index + i <= kLastSgpr && a != f[ins.dst.index + i])
+			{
+				Fact c;
+				c.kind = (a.kind == FactKind::None && f[ins.dst.index + i].kind == FactKind::None) ? FactKind::None :
+				                                                                                       FactKind::Conflict;
+				set(ins.dst.index + i, c);
+			}
+		}
+		return;
+	}
+	for (unsigned r = 0; r < 128; r++)
+		if (ws[r])
+			set(r, Fact());
+}
+
+bool Door::run_facts()
+{
+	for (auto &b : blocks)
+		b.facts_known = false;
+	blocks[0].in_facts = entry_facts();
+	blocks[0].facts_known = true;
+	std::vector<Facts> out(blocks.size());
+	std::vector<bool> out_known(blocks.size(), false);
+	bool changed = true;
+	unsigned rounds = 0;
+	while (changed)
+	{
+		if (++rounds > 1000)
+			return refuse("the facts about the scalar registers do not settle");
+		changed = false;
+		for (size_t bi = 0; bi < blocks.size(); bi++)
+		{
+			auto &b = blocks[bi];
+			Facts in_f;
+			bool known = false;
+			if (bi == 0)
+			{
+				in_f = entry_facts();
+				known = true;
+			}
+			for (int p : b.pred)
+			{
+				if (!out_known[p])
+					continue;
+				if (!known)
+				{
+					in_f = out[p];
+					known = true;
+				}
+				else
+				{
+					for (int r = 0; r < 128; r++)
+						if (in_f[r] != out[p][r])
+						{
+							Fact c;
+							c.kind = FactKind::Conflict;
+							in_f[r] = c;
+						}
+				}
+			}
+			if (!known)
+				continue;
+			b.in_facts = in_f;
+			b.facts_known = true;
+			Facts f = in_f;
+			for (size_t i = b.first; i <= b.last; i++)
+				transfer(code()[i], f);
+			bool differs = !out_known[bi];
+			if (!differs)
+				for (int r = 0; r < 128 && !differs; r++)
+					differs = f[r] != out[bi][r];
+			if (differs)
+			{
+				out[bi] = f;
+				out_known[bi] = true;
+				changed = true;
+			}
+		}
+	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------------------- emission
+
+bool Door::emit_prologue()
+{
+	cur = entry;
+	// The registers.
+	auto make = [&]() {
+		auto *a = ctx.construct<AllocaInst>(PointerType::get(t_i32(), uint32_t(DXIL::AddressSpace::Thread)), t_i32(), c32(1));
+		emit(a);
+		return a;
+	};
+	for (unsigned r = 0; r <= kLastSgpr; r++)
+	{
+		sreg[r] = make();
+		shadow[r] = make();
+	}
+	for (unsigned r : { kVccLo, kVccHi, kM0, kExecLo, kExecHi })
+		sreg[r] = make();
+	scc = make();
+	for (unsigned v = 0; v <= max_vgpr && v < 256; v++)
+		vreg[v] = make();
+
+	if (uses_lds)
+	{
+		// The share as the program reserves it, and one spare word behind it when that still fits the PC's limit
+		// of 64 KiB: an access outside the share lands there (see lds_pointer).
+		auto *array = ArrayType::get(t_i32(), lds_words + (lds_spare ? 1 : 0));
+		lds = ctx.construct<GlobalVariable>(PointerType::get(array, uint32_t(DXIL::AddressSpace::GroupShared)),
+		                                    GlobalVariable::LinkageTypes::InternalLinkage, false);
+		mod.add_global_variable(lds);
+	}
+
+	lane = xbox("xbox.GetLaneID", t_i32(), {});
+
+	// Everything starts at zero, as the PC wants every variable written before it is read.
+	for (unsigned r = 0; r <= kLastSgpr; r++)
+	{
+		emit(ctx.construct<StoreInst>(sreg[r], c32(0)));
+		emit(ctx.construct<StoreInst>(shadow[r], c32(0)));
+	}
+	for (unsigned r : { kVccLo, kVccHi, kM0 })
+		emit(ctx.construct<StoreInst>(sreg[r], c32(0)));
+	emit(ctx.construct<StoreInst>(scc, c32(0)));
+	for (unsigned v = 0; v <= max_vgpr && v < 256; v++)
+		emit(ctx.construct<StoreInst>(vreg[v], c32(0)));
+
+	// EXEC: the lanes the subgroup has.
+	{
+		Value *b = xbox("xbox.Ballot64", t_v2(t_i32()), { c32(1) });
+		emit(ctx.construct<StoreInst>(sreg[kExecLo], extract(b, 0, t_i32())));
+		emit(ctx.construct<StoreInst>(sreg[kExecHi], wave == 32 ? (Value *)c32(0) : extract(b, 1, t_i32())));
+	}
+
+	// The root parameters, as the module's first table places them.
+	for (auto &e : in.tables.layout)
+	{
+		unsigned r = e.scalar_register;
+		if (e.kind == 0)
+		{
+			uint32_t ri = range(DXIL::ResourceType::CBV, DXIL::ResourceKind::CBuffer, e.fixed_index, 0, 1);
+			Value *h = handle(DXIL::ResourceType::CBV, ri, c32(0));
+			for (unsigned i = 0; i < e.count && r + i <= kLastSgpr; i++)
+				emit(ctx.construct<StoreInst>(sreg[r + i], cbuffer_word(h, c32(4 * i))));
+		}
+		// Tables and root buffers: their registers hold offsets, which start at 0.
+	}
+
+	// The thread group's number and each thread's number in it.
+	for (int i = 0; i < 3; i++)
+		if (tgid_reg[i] >= 0 && tgid_reg[i] <= int(kLastSgpr))
+			emit(ctx.construct<StoreInst>(sreg[tgid_reg[i]], dx(DXIL::Op::GroupId, t_i32(), nullptr, { c32(uint32_t(i)) })));
+	for (unsigned i = 0; i < thread_id_vgprs && i < 3 && i <= max_vgpr; i++)
+		emit(ctx.construct<StoreInst>(vreg[i], dx(DXIL::Op::ThreadIdInGroup, t_i32(), nullptr, { c32(i) })));
+	return true;
+}
+
+bool Door::emit_block(Block &b)
+{
+	cur = b.bb;
+	active_cache = nullptr;
+	facts = b.in_facts;
+	auto &c = code();
+	for (size_t i = b.first; i <= b.last; i++)
+	{
+		auto &ins = c[i];
+		if (!emit_instruction(ins, i))
+			return false;
+		transfer(ins, facts);
+	}
+	// The block's end.
+	auto &last = c[b.last];
+	if (is_end(last))
+	{
+		emit(ctx.construct<ReturnInst>(nullptr));
+		return true;
+	}
+	if (is_branch(last))
+	{
+		BasicBlock *target = blocks[b.succ[0]].bb;
+		if (last.opcode == 2)
+		{
+			cur->add_successor(target);
+			emit(ctx.construct<BranchInst>(target));
+			return true;
+		}
+		BasicBlock *next = blocks[b.succ[1]].bb;
+		if (next == target)
+		{
+			// A branch to the very next instruction: both ways lead to the same place.
+			cur->add_successor(target);
+			emit(ctx.construct<BranchInst>(target));
+			return true;
+		}
+		Value *cond = nullptr;
+		switch (last.opcode)
+		{
+		case 4: cond = b_not(get_scc()); break;
+		case 5: cond = get_scc(); break;
+		case 6:
+		case 7:
+		{
+			Value *v = wave == 32 ? rs(kVccLo) : bor(rs(kVccLo), rs(kVccHi));
+			cond = icmp(last.opcode == 6 ? Instruction::ICMP_EQ : Instruction::ICMP_NE, v, c32(0));
+			break;
+		}
+		case 8:
+		case 9:
+		{
+			Value *v = wave == 32 ? rs(kExecLo) : bor(rs(kExecLo), rs(kExecHi));
+			cond = icmp(last.opcode == 8 ? Instruction::ICMP_EQ : Instruction::ICMP_NE, v, c32(0));
+			break;
+		}
+		default:
+			return refuse_at(last, "a branch this door does not read");
+		}
+		cur->add_successor(target);
+		cur->add_successor(next);
+		emit(ctx.construct<BranchInst>(target, next, cond));
+		return true;
+	}
+	BasicBlock *next = blocks[b.succ[0]].bb;
+	cur->add_successor(next);
+	emit(ctx.construct<BranchInst>(next));
+	return true;
+}
+
+bool Door::emit_instruction(const MInst &ins, size_t)
+{
+	switch (ins.format)
+	{
+	case WalkFormat::kSop2: return emit_sop2(ins);
+	case WalkFormat::kSop1: return emit_sop1(ins);
+	case WalkFormat::kSopc: return emit_sopc(ins);
+	case WalkFormat::kSopk: return emit_sopk(ins);
+	case WalkFormat::kSopp: return emit_sopp(ins);
+	case WalkFormat::kSmem: return emit_smem(ins);
+	case WalkFormat::kVop1:
+	case WalkFormat::kVop2:
+	case WalkFormat::kVopc:
+	case WalkFormat::kVop3:
+	case WalkFormat::kVop3p: return emit_vop(ins);
+	case WalkFormat::kDs: return emit_ds(ins);
+	case WalkFormat::kMubuf: return emit_mubuf(ins, ins.opcode <= 7 || (ins.opcode >= 0x80 && ins.opcode <= 0x87), 0);
+	case WalkFormat::kMtbuf: return emit_mubuf(ins, true, ins.mtbuf.format);
+	case WalkFormat::kMimg: return emit_mimg(ins);
+	case WalkFormat::kFlat: return refuse_at(ins, "a memory access by address (flat, global or scratch)");
+	case WalkFormat::kExp: return refuse_at(ins, "an export (a drawing shader's output)");
+	case WalkFormat::kVintrp: return refuse_at(ins, "an attribute interpolation (a drawing shader's input)");
+	default: return refuse_at(ins, "an instruction of a format this door does not read");
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------- scalar ALU
+
+bool Door::emit_sop2(const MInst &ins)
+{
+	unsigned op = ins.opcode;
+	unsigned d = ins.dst.index;
+	bool wide_logic = op == 11 || (op >= 15 && op <= 29 && op % 2 == 1);
+	if (wide_logic)
+	{
+		Value *a = src64(ins.src[0]);
+		Value *b = src64(ins.src[1]);
+		if (!a || !b)
+			return false;
+		Value *r = nullptr;
+		switch (op)
+		{
+		case 11: ws64(d, sel(get_scc(), a, b)); return true;
+		case 15: r = band(a, b); break;
+		case 17: r = bor(a, b); break;
+		case 19: r = bxor(a, b); break;
+		case 21: r = band(a, bnot(b)); break;
+		case 23: r = bor(a, bnot(b)); break;
+		case 25: r = bnot(band(a, b)); break;
+		case 27: r = bnot(bor(a, b)); break;
+		case 29: r = bnot(bxor(a, b)); break;
+		default: return refuse_at(ins, "a scalar 64-bit operation this door does not read");
+		}
+		ws64(d, r);
+		set_scc(nz(r));
+		return true;
+	}
+	if (op == 31 || op == 33 || op == 35 || op == 41 || op == 42 || op == 37)
+	{
+		if (op == 37)
+		{
+			Value *a = src(ins.src[0]);
+			Value *b = src(ins.src[1]);
+			if (!a || !b)
+				return false;
+			Value *ones = sub(shl(c64(1), zext64(band(a, c32(63)))), c64(1));
+			ws64(d, shl(ones, zext64(band(b, c32(63)))));
+			return true;
+		}
+		Value *a = src64(ins.src[0]);
+		Value *b = src(ins.src[1]);
+		if (!a || !b)
+			return false;
+		Value *r = nullptr;
+		if (op == 31)
+			r = shl(a, zext64(band(b, c32(63))));
+		else if (op == 33)
+			r = lshr(a, zext64(band(b, c32(63))));
+		else if (op == 35)
+			r = ashr(a, zext64(band(b, c32(63))));
+		else
+		{
+			Value *off = zext64(band(b, c32(63)));
+			Value *width = zext64(band(lshr(b, c32(16)), c32(0x7f)));
+			Value *shifted = lshr(a, off);
+			Value *wide_enough = icmp(Instruction::ICMP_UGE, width, c64(64));
+			Value *mask = sel(wide_enough, c64(~0ull), sub(shl(c64(1), band(width, c64(63))), c64(1)));
+			r = band(shifted, mask);
+			if (op == 42)
+			{
+				Value *sh = sub(c64(64), band(width, c64(127)));
+				Value *small = icmp(Instruction::ICMP_ULT, width, c64(64));
+				Value *signed_r = ashr(shl(r, band(sh, c64(63))), band(sh, c64(63)));
+				r = sel(small, signed_r, r);
+			}
+			r = sel(icmp(Instruction::ICMP_EQ, width, c64(0)), c64(0), r);
+		}
+		ws64(d, r);
+		set_scc(nz(r));
+		return true;
+	}
+
+	Value *a = src(ins.src[0]);
+	Value *b = src(ins.src[1]);
+	if (!a || !b)
+		return false;
+	Value *r = nullptr;
+	switch (op)
+	{
+	case 0:
+		r = add(a, b);
+		set_scc(icmp(Instruction::ICMP_ULT, r, a));
+		break;
+	case 1:
+		r = sub(a, b);
+		set_scc(icmp(Instruction::ICMP_ULT, a, b));
+		break;
+	case 2:
+	case 3:
+	{
+		r = op == 2 ? add(a, b) : sub(a, b);
+		// Signed overflow: the operands' signs agree (add) or differ (sub) and the result's sign differs from a.
+		Value *sa = lshr(a, c32(31)), *sb = lshr(b, c32(31)), *sr = lshr(r, c32(31));
+		Value *same = icmp(op == 2 ? Instruction::ICMP_EQ : Instruction::ICMP_NE, sa, sb);
+		set_scc(b_and(same, icmp(Instruction::ICMP_NE, sa, sr)));
+		break;
+	}
+	case 4:
+	{
+		Value *carry = zext(get_scc());
+		Value *wide = add(add(zext64(a), zext64(b)), zext64(carry));
+		r = lo32(wide);
+		set_scc(nz(hi32(wide)));
+		break;
+	}
+	case 5:
+	{
+		Value *borrow = zext(get_scc());
+		Value *wide = sub(sub(zext64(a), zext64(b)), zext64(borrow));
+		r = lo32(wide);
+		set_scc(nz(hi32(wide)));
+		break;
+	}
+	case 6: { Value *c = icmp(Instruction::ICMP_SLT, a, b); r = sel(c, a, b); set_scc(c); break; }
+	case 7: { Value *c = icmp(Instruction::ICMP_ULT, a, b); r = sel(c, a, b); set_scc(c); break; }
+	case 8: { Value *c = icmp(Instruction::ICMP_SGT, a, b); r = sel(c, a, b); set_scc(c); break; }
+	case 9: { Value *c = icmp(Instruction::ICMP_UGT, a, b); r = sel(c, a, b); set_scc(c); break; }
+	case 10:
+		r = sel(get_scc(), a, b);
+		if (d <= kLastSgpr && ins.src[0].kind == OperandKind::kSgpr && ins.src[1].kind == OperandKind::kSgpr &&
+		    ins.src[0].index <= kLastSgpr && ins.src[1].index <= kLastSgpr)
+		{
+			Value *s0 = read_shadow(ins.src[0].index), *s1 = read_shadow(ins.src[1].index);
+			Value *sh = sel(get_scc(), s0, s1);
+			ws(d, r);
+			write_shadow(d, sh);
+			return true;
+		}
+		break;
+	case 14: r = band(a, b); set_scc(nz(r)); break;
+	case 16: r = bor(a, b); set_scc(nz(r)); break;
+	case 18: r = bxor(a, b); set_scc(nz(r)); break;
+	case 20: r = band(a, bnot(b)); set_scc(nz(r)); break;
+	case 22: r = bor(a, bnot(b)); set_scc(nz(r)); break;
+	case 24: r = bnot(band(a, b)); set_scc(nz(r)); break;
+	case 26: r = bnot(bor(a, b)); set_scc(nz(r)); break;
+	case 28: r = bnot(bxor(a, b)); set_scc(nz(r)); break;
+	case 30: r = shl(a, band(b, c32(31))); set_scc(nz(r)); break;
+	case 32: r = lshr(a, band(b, c32(31))); set_scc(nz(r)); break;
+	case 34: r = ashr(a, band(b, c32(31))); set_scc(nz(r)); break;
+	case 36: r = shl(sub(shl(c32(1), band(a, c32(31))), c32(1)), band(b, c32(31))); break;
+	case 38: r = mul(a, b); break;
+	case 39:
+	case 40:
+	{
+		Value *off = band(b, c32(31));
+		Value *width = band(lshr(b, c32(16)), c32(0x7f));
+		Value *full = icmp(Instruction::ICMP_UGE, width, c32(32));
+		Value *mask = sel(full, c32(~0u), sub(shl(c32(1), band(width, c32(31))), c32(1)));
+		r = band(lshr(a, off), mask);
+		if (op == 40)
+		{
+			Value *sh = band(sub(c32(32), width), c32(31));
+			r = sel(full, r, ashr(shl(r, sh), sh));
+		}
+		r = sel(icmp(Instruction::ICMP_EQ, width, c32(0)), c32(0), r);
+		set_scc(nz(r));
+		break;
+	}
+	case 44:
+	{
+		Value *diff = sub(a, b);
+		Value *neg = icmp(Instruction::ICMP_SLT, diff, c32(0));
+		r = sel(neg, sub(c32(0), diff), diff);
+		set_scc(nz(r));
+		break;
+	}
+	case 46: case 47: case 48: case 49:
+	{
+		unsigned n = op - 45;
+		Value *wide = add(shl(zext64(a), c64(n)), zext64(b));
+		r = lo32(wide);
+		set_scc(nz(hi32(wide)));
+		break;
+	}
+	case 50: r = bor(band(a, c32(0xffff)), shl(b, c32(16))); break;
+	case 51: r = bor(band(a, c32(0xffff)), band(b, c32(0xffff0000u))); break;
+	case 52: r = bor(lshr(a, c32(16)), band(b, c32(0xffff0000u))); break;
+	case 53: r = hi32(mul(zext64(a), zext64(b))); break;
+	case 54: r = hi32(mul(sext64(a), sext64(b))); break;
+	default:
+		return refuse_at(ins, "a scalar operation this door does not read");
+	}
+	ws(d, r);
+	return true;
+}
+
+bool Door::emit_sop1(const MInst &ins)
+{
+	unsigned op = ins.opcode;
+	unsigned d = ins.dst.index;
+	auto copy_shadow = [&](unsigned n) {
+		for (unsigned i = 0; i < n; i++)
+			if (ins.src[0].kind == OperandKind::kSgpr && ins.src[0].index + i <= kLastSgpr && d + i <= kLastSgpr)
+				write_shadow(d + i, read_shadow(ins.src[0].index + i));
+	};
+	switch (op)
+	{
+	case 3:
+	{
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		ws(d, a);
+		copy_shadow(1);
+		return true;
+	}
+	case 4:
+	{
+		Value *a = src64(ins.src[0]);
+		if (!a)
+			return false;
+		ws64(d, a);
+		copy_shadow(2);
+		return true;
+	}
+	case 5:
+	case 6:
+	{
+		unsigned n = op == 6 ? 2 : 1;
+		Value *c = get_scc();
+		for (unsigned i = 0; i < n; i++)
+		{
+			Operand o = ins.src[0];
+			if (o.kind == OperandKind::kSgpr || o.kind == OperandKind::kSpecialRegister)
+				o.index += i;
+			Value *a = (n == 2 && o.kind != OperandKind::kSgpr && o.kind != OperandKind::kSpecialRegister) ?
+			               (i == 0 ? lo32(src64(ins.src[0])) : hi32(src64(ins.src[0]))) :
+			               src(o);
+			if (!a)
+				return false;
+			ws(d + i, sel(c, a, rs(d + i)));
+		}
+		return true;
+	}
+	case 7: { Value *a = src(ins.src[0]); if (!a) return false; Value *r = bnot(a); ws(d, r); set_scc(nz(r)); return true; }
+	case 8: { Value *a = src64(ins.src[0]); if (!a) return false; Value *r = bnot(a); ws64(d, r); set_scc(nz(r)); return true; }
+	case 9:
+	case 10:
+	{
+		// Whole quad mode: a group of four lanes is all on when any of them is.
+		Value *a = op == 10 ? src64(ins.src[0]) : src(ins.src[0]);
+		if (!a)
+			return false;
+		bool w = op == 10;
+		auto K = [&](uint64_t v) -> Value * { return w ? (Value *)c64(v) : (Value *)c32(uint32_t(v)); };
+		Value *x = bor(a, lshr(a, K(1)));
+		x = bor(x, lshr(x, K(2)));
+		x = band(x, K(0x1111111111111111ull));
+		x = bor(x, shl(x, K(1)));
+		x = bor(x, shl(x, K(2)));
+		if (w)
+			ws64(d, x);
+		else
+			ws(d, x);
+		set_scc(nz(x));
+		return true;
+	}
+	case 11: { Value *a = src(ins.src[0]); if (!a) return false; ws(d, dx(DXIL::Op::Bfrev, t_i32(), t_i32(), { a })); return true; }
+	case 12:
+	{
+		Value *a = src64(ins.src[0]);
+		if (!a)
+			return false;
+		Value *lo = dx(DXIL::Op::Bfrev, t_i32(), t_i32(), { lo32(a) });
+		Value *hi = dx(DXIL::Op::Bfrev, t_i32(), t_i32(), { hi32(a) });
+		ws(d, hi);
+		ws(d + 1, lo);
+		return true;
+	}
+	case 13:
+	case 15:
+	{
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		Value *r = dx(DXIL::Op::Countbits, t_i32(), t_i32(), { op == 13 ? bnot(a) : a });
+		ws(d, r);
+		set_scc(nz(r));
+		return true;
+	}
+	case 14:
+	case 16:
+	{
+		Value *a = src64(ins.src[0]);
+		if (!a)
+			return false;
+		if (op == 14)
+			a = bnot(a);
+		Value *r = add(dx(DXIL::Op::Countbits, t_i32(), t_i32(), { lo32(a) }),
+		               dx(DXIL::Op::Countbits, t_i32(), t_i32(), { hi32(a) }));
+		ws(d, r);
+		set_scc(nz(r));
+		return true;
+	}
+	case 17:
+	case 19:
+	{
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		ws(d, dx(DXIL::Op::FirstbitLo, t_i32(), t_i32(), { op == 17 ? bnot(a) : a }));
+		return true;
+	}
+	case 18:
+	case 20:
+	{
+		Value *a = src64(ins.src[0]);
+		if (!a)
+			return false;
+		if (op == 18)
+			a = bnot(a);
+		Value *l = dx(DXIL::Op::FirstbitLo, t_i32(), t_i32(), { lo32(a) });
+		Value *h = dx(DXIL::Op::FirstbitLo, t_i32(), t_i32(), { hi32(a) });
+		Value *hv = sel(icmp(Instruction::ICMP_EQ, h, c32(~0u)), c32(~0u), add(h, c32(32)));
+		ws(d, sel(icmp(Instruction::ICMP_EQ, l, c32(~0u)), hv, l));
+		return true;
+	}
+	case 21:
+	{
+		// The first one from the top, counted from bit 31 (-1 for zero): DXIL's FirstbitHi counts the same way.
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		ws(d, dx(DXIL::Op::FirstbitHi, t_i32(), t_i32(), { a }));
+		return true;
+	}
+	case 23:
+	{
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		ws(d, dx(DXIL::Op::FirstbitSHi, t_i32(), t_i32(), { a }));
+		return true;
+	}
+	case 25: { Value *a = src(ins.src[0]); if (!a) return false; ws(d, ashr(shl(a, c32(24)), c32(24))); return true; }
+	case 26: { Value *a = src(ins.src[0]); if (!a) return false; ws(d, ashr(shl(a, c32(16)), c32(16))); return true; }
+	case 27:
+	case 29:
+	{
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		Value *bit = shl(c32(1), band(a, c32(31)));
+		Value *old = rs(d);
+		ws(d, op == 27 ? band(old, bnot(bit)) : bor(old, bit));
+		return true;
+	}
+	case 28:
+	case 30:
+	{
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		Value *bit = shl(c64(1), zext64(band(a, c32(63))));
+		Value *old = rs64(d);
+		ws64(d, op == 28 ? band(old, bnot(bit)) : bor(old, bit));
+		return true;
+	}
+	case 52:
+	{
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		Value *r = sel(icmp(Instruction::ICMP_SLT, a, c32(0)), sub(c32(0), a), a);
+		ws(d, r);
+		set_scc(nz(r));
+		return true;
+	}
+	case 36: case 37: case 38: case 39: case 40: case 41: case 42: case 43:
+	case 55: case 56: case 57: case 58:
+	case 60: case 61: case 62: case 63: case 64: case 65: case 66: case 67:
+	case 68: case 69: case 70: case 71:
+	{
+		bool b32 = op >= 60;
+		unsigned kind = b32 ? (op <= 67 ? op - 60 : op - 68 + 8) : (op <= 43 ? op - 36 : op - 55 + 8);
+		Value *a = b32 ? src(ins.src[0]) : src64(ins.src[0]);
+		if (!a)
+			return false;
+		Value *exec = b32 ? rs(kExecLo) : rs64(kExecLo);
+		Value *ne;
+		bool wr = false;
+		switch (kind)
+		{
+		case 0: ne = band(a, exec); break;
+		case 1: ne = bor(a, exec); break;
+		case 2: ne = bxor(a, exec); break;
+		case 3: ne = band(a, bnot(exec)); break;
+		case 4: ne = bor(a, bnot(exec)); break;
+		case 5: ne = bnot(band(a, exec)); break;
+		case 6: ne = bnot(bor(a, exec)); break;
+		case 7: ne = bnot(bxor(a, exec)); break;
+		case 8: ne = band(bnot(a), exec); break;
+		case 9: ne = bor(bnot(a), exec); break;
+		case 10: ne = band(bnot(a), exec); wr = true; break;
+		case 11: ne = band(a, bnot(exec)); wr = true; break;
+		default: return refuse_at(ins, "an EXEC operation this door does not read");
+		}
+		if (b32)
+		{
+			ws(d, wr ? ne : exec);
+			ws(kExecLo, ne);
+		}
+		else
+		{
+			ws64(d, wr ? ne : exec);
+			ws64(kExecLo, ne);
+		}
+		set_scc(nz(ne));
+		return true;
+	}
+	case 44:
+	case 45:
+	{
+		// Each group of four mask bits becomes one bit.
+		bool w = op == 45;
+		Value *a = w ? src64(ins.src[0]) : src(ins.src[0]);
+		if (!a)
+			return false;
+		Value *r = w ? (Value *)c64(0) : (Value *)c32(0);
+		unsigned groups = w ? 16 : 8;
+		for (unsigned g = 0; g < groups; g++)
+		{
+			Value *nib = w ? band(lshr(a, c64(4 * g)), c64(0xf)) : band(lshr(a, c32(4 * g)), c32(0xf));
+			Value *bit = w ? zext64(nz(nib)) : zext(nz(nib));
+			r = bor(r, w ? shl(bit, c64(g)) : shl(bit, c32(g)));
+		}
+		if (w)
+			ws64(d, r);
+		else
+			ws(d, r);
+		set_scc(nz(r));
+		return true;
+	}
+	case 59:
+	{
+		Value *a = src(ins.src[0]);
+		if (!a)
+			return false;
+		Value *r = c64(0);
+		Value *wa = zext64(a);
+		for (unsigned i = 0; i < 32; i++)
+		{
+			Value *bit = band(lshr(wa, c64(i)), c64(1));
+			r = bor(r, shl(bit, c64(2 * i)));
+			r = bor(r, shl(bit, c64(2 * i + 1)));
+		}
+		ws64(d, r);
+		return true;
+	}
+	case 31:
+		// s_getpc_b64: the address of the program's own code. Compilers take it for the upper half of the
+		// addresses they form from the 32-bit table registers; the door turns those addresses into handles and never
+		// reads their upper half. The lower half here is the place in the program; a load from an address made from
+		// it alone reaches no table and is refused at that load.
+		ws(d, c32(ins.pc + 4));
+		ws(d + 1, c32(0));
+		return true;
+	case 46: case 47: case 48: case 49: case 73:
+		return refuse_at(ins, "a scalar move through M0 (registers chosen at run time)");
+	default:
+		return refuse_at(ins, "a scalar operation this door does not read");
+	}
+}
+
+bool Door::emit_sopc(const MInst &ins)
+{
+	unsigned op = ins.opcode;
+	if (op == 14 || op == 15)
+	{
+		Value *a = src64(ins.src[0]);
+		Value *b = src(ins.src[1]);
+		if (!a || !b)
+			return false;
+		Value *bit = band(lshr(a, zext64(band(b, c32(63)))), c64(1));
+		set_scc(icmp(op == 14 ? Instruction::ICMP_EQ : Instruction::ICMP_NE, bit, c64(0)));
+		return true;
+	}
+	if (op == 18 || op == 19)
+	{
+		Value *a = src64(ins.src[0]);
+		Value *b = src64(ins.src[1]);
+		if (!a || !b)
+			return false;
+		set_scc(icmp(op == 18 ? Instruction::ICMP_EQ : Instruction::ICMP_NE, a, b));
+		return true;
+	}
+	Value *a = src(ins.src[0]);
+	Value *b = src(ins.src[1]);
+	if (!a || !b)
+		return false;
+	static const Instruction::Predicate preds[12] = {
+		Instruction::ICMP_EQ, Instruction::ICMP_NE, Instruction::ICMP_SGT, Instruction::ICMP_SGE,
+		Instruction::ICMP_SLT, Instruction::ICMP_SLE, Instruction::ICMP_EQ, Instruction::ICMP_NE,
+		Instruction::ICMP_UGT, Instruction::ICMP_UGE, Instruction::ICMP_ULT, Instruction::ICMP_ULE
+	};
+	if (op < 12)
+	{
+		set_scc(icmp(preds[op], a, b));
+		return true;
+	}
+	if (op == 12 || op == 13)
+	{
+		Value *bit = band(lshr(a, band(b, c32(31))), c32(1));
+		set_scc(icmp(op == 12 ? Instruction::ICMP_EQ : Instruction::ICMP_NE, bit, c32(0)));
+		return true;
+	}
+	return refuse_at(ins, "a scalar compare this door does not read");
+}
+
+bool Door::emit_sopk(const MInst &ins)
+{
+	unsigned op = ins.opcode;
+	unsigned d = ins.dst.index;
+	uint32_t simm = uint32_t(sext16(ins.immediate));
+	uint32_t uimm = ins.immediate & 0xffff;
+	static const Instruction::Predicate preds[12] = {
+		Instruction::ICMP_EQ, Instruction::ICMP_NE, Instruction::ICMP_SGT, Instruction::ICMP_SGE,
+		Instruction::ICMP_SLT, Instruction::ICMP_SLE, Instruction::ICMP_EQ, Instruction::ICMP_NE,
+		Instruction::ICMP_UGT, Instruction::ICMP_UGE, Instruction::ICMP_ULT, Instruction::ICMP_ULE
+	};
+	switch (op)
+	{
+	case 0: ws(d, c32(simm)); return true;
+	case 1: return true;  // s_version: no effect
+	case 2: ws(d, sel(get_scc(), c32(simm), rs(d))); return true;
+	case 3: case 4: case 5: case 6: case 7: case 8:
+		set_scc(icmp(preds[op - 3], rs(d), c32(simm)));
+		return true;
+	case 9: case 10: case 11: case 12: case 13: case 14:
+		set_scc(icmp(preds[op - 3], rs(d), c32(uimm)));
+		return true;
+	case 15:
+	{
+		Value *a = rs(d);
+		Value *r = add(a, c32(simm));
+		Value *sa = lshr(a, c32(31)), *sr = lshr(r, c32(31));
+		Value *same = icmp(Instruction::ICMP_EQ, sa, c32(simm >> 31));
+		set_scc(b_and(same, icmp(Instruction::ICMP_NE, sa, sr)));
+		ws(d, r);
+		return true;
+	}
+	case 16: ws(d, mul(rs(d), c32(simm))); return true;
+	case 23: case 24: case 25: case 26: return true;  // waits
+	case 19: case 21:
+	{
+		// Writing a hardware register: the floating-point mode (register 1) changes rounding and denormals only.
+		unsigned hwreg = ins.immediate & 0x3f;
+		if (hwreg == 1)
+			return true;
+		return refuse_at(ins, "a write to a hardware register other than the floating-point mode");
+	}
+	case 18: return refuse_at(ins, "a read of a hardware register");
+	default: return refuse_at(ins, "a scalar operation with a constant this door does not read");
+	}
+}
+
+bool Door::emit_sopp(const MInst &ins)
+{
+	switch (ins.opcode)
+	{
+	case 0: case 3: case 12: case 14: case 15: case 19: case 20: case 21: case 22: case 32: case 33: case 34: case 35:
+	case 36: case 37: case 40:
+		return true;  // waits, hints, priorities and modes: nothing to do on the PC
+	case 1: case 27: case 30: case 2: case 4: case 5: case 6: case 7: case 8: case 9:
+		return true;  // the block's end does it
+	case 31:
+		return true;
+	case 10:
+		// s_barrier: every wave of the group waits here. On the hardware the program's own waits before it make
+		// its writes visible; here the barrier itself orders the group's shared memory and the buffers and images.
+		dx(DXIL::Op::Barrier, t_void(), nullptr,
+		   { c32(DXIL::SyncThreadGroup | DXIL::AccessGroupShared | DXIL::AccessUAVGlobal) });
+		return true;
+	case 16: case 17: return refuse_at(ins, "a message to the hardware (s_sendmsg)");
+	case 11: case 13: case 18: return refuse_at(ins, "a stop of the wave (kill, halt or trap)");
+	default: return refuse_at(ins, "a program-flow instruction this door does not read");
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------- scalar memory
+
+bool Door::emit_smem(const MInst &ins)
+{
+	unsigned op = ins.opcode;
+	bool buffer = op >= 8 && op <= 12;
+	if (!(op <= 4 || buffer))
+	{
+		if (op == 0x28 || op == 0x29 || op == 0x26 || op == 0x27)
+			return true;  // cache hints
+		return refuse_at(ins, "a scalar memory operation other than a load");
+	}
+	unsigned n = buffer ? (1u << (op - 8)) : (1u << op);
+	unsigned base = ins.smem.sbase * 2;
+	int32_t imm = int32_t(ins.smem.offset << 11) >> 11;  // 21-bit signed
+	Value *soff = ins.smem.soffset == kNull ? (Value *)c32(0) : rs(ins.smem.soffset);
+	unsigned d = ins.smem.sdst;
+	if (d + n - 1 > kLastSgpr && !(d == kVccLo && n <= 2))
+		return refuse_at(ins, "a scalar load into registers past the ordinary ones");
+
+	if (buffer)
+	{
+		Value *h = nullptr;
+		Value *base_off = nullptr;
+		DXIL::ResourceType cls;
+		if (!descriptor_handle(ins, base, 4, 2, DXIL::ResourceKind::CBuffer, &h, &cls, &base_off))
+			return false;
+		Value *at = add(add(base_off, c32(uint32_t(imm))), soff);
+		at = band(at, c32(~3u));
+		for (unsigned i = 0; i < n; i++)
+		{
+			Value *word;
+			Value *byte = add(at, c32(4 * i));
+			if (cls == DXIL::ResourceType::CBV)
+				word = cbuffer_word(h, byte);
+			else
+			{
+				Value *v = dx(DXIL::Op::BufferLoad, t_v4(t_i32()), t_v4(t_i32()), { h, byte, UndefValue::get(t_i32()) });
+				word = extract(v, 0, t_i32());
+			}
+			ws(d + i, word);
+		}
+		return true;
+	}
+
+	const Fact &f = facts[base <= kLastSgpr ? base : 0];
+	if (base > kLastSgpr)
+		return refuse_at(ins, "a scalar load from an address in special registers");
+	Value *at = add(add(rs(base), c32(uint32_t(imm))), soff);
+	if (f.kind == FactKind::Table)
+	{
+		// Descriptors: each register gets the place it came from (32 bytes to a place).
+		for (unsigned i = 0; i < n; i++)
+		{
+			Value *place = lshr(add(at, c32(4 * i)), c32(5));
+			ws(d + i, c32(0));
+			write_shadow(d + i, place);
+		}
+		return true;
+	}
+	if (f.kind == FactKind::SamplerTable)
+	{
+		for (unsigned i = 0; i < n; i++)
+		{
+			Value *place = lshr(add(at, c32(4 * i)), c32(4));
+			ws(d + i, c32(0));
+			write_shadow(d + i, place);
+		}
+		return true;
+	}
+	if (f.kind == FactKind::RootBuffer)
+	{
+		auto *entry = second_table_entry(f.root_reg, 0, 1);
+		if (!entry)
+			return refuse_at(ins, "a scalar load from a root buffer whose class the shader's table does not say");
+		uint8_t cls = entry->resource_class;
+		DXIL::ResourceType t = cls == 2 ? DXIL::ResourceType::CBV : cls == 3 ? DXIL::ResourceType::UAV :
+		                                                                       DXIL::ResourceType::SRV;
+		DXIL::ResourceKind k = t == DXIL::ResourceType::CBV ? DXIL::ResourceKind::CBuffer : DXIL::ResourceKind::RawBuffer;
+		uint32_t r = range(t, k, f.space, 0, 1);
+		Value *h = handle(t, r, c32(0));
+		at = band(at, c32(~3u));
+		for (unsigned i = 0; i < n; i++)
+		{
+			Value *byte = add(at, c32(4 * i));
+			Value *word;
+			if (t == DXIL::ResourceType::CBV)
+				word = cbuffer_word(h, byte);
+			else
+				word = extract(dx(DXIL::Op::BufferLoad, t_v4(t_i32()), t_v4(t_i32()), { h, byte, UndefValue::get(t_i32()) }), 0,
+				               t_i32());
+			ws(d + i, word);
+		}
+		return true;
+	}
+	if (f.kind == FactKind::Conflict)
+		return refuse_at(ins, "a scalar load from an address that differs by path");
+	return refuse_at(ins, "a scalar load from an address the door cannot trace to a root parameter");
+}
+
+// ---------------------------------------------------------------------------------------------------- vector ALU
+
+// DPP: which lane src0 is read from, and whether this lane writes at all.
+struct DppRead
+{
+	Value *src_lane = nullptr;
+	Value *valid = nullptr;  // the source lane is inside the row
+};
+
+bool Door::emit_vop(const MInst &ins)
+{
+	if (ins.format == WalkFormat::kVop3p)
+		return refuse_at(ins, "a packed 16-bit vector operation");
+
+	unsigned op3 = ins.format == WalkFormat::kVop1 ? 0x180 + ins.opcode :
+	               ins.format == WalkFormat::kVop2 ? 0x100 + ins.opcode :
+	                                                 ins.opcode;
+	bool vop3 = ins.format == WalkFormat::kVop3;
+	Operand ops[3] = { ins.src[0], ins.src[1], ins.src[2] };
+
+	// DPP and SDWA: the second word carries src0 and how it is taken.
+	bool dpp16 = false, dpp8 = false, sdwa = false;
+	uint32_t ext = 0;
+	if (!vop3 && ins.src[0].kind == OperandKind::kInline && ins.has_constant_word)
+	{
+		unsigned code0 = ins.src[0].index;
+		ext = ins.constant_word;
+		if (code0 == kDpp16)
+			dpp16 = true;
+		else if (code0 == kDpp8 || code0 == kDpp8Fi)
+			dpp8 = true;
+		else if (code0 == kSdwa)
+			sdwa = true;
+		if (dpp16 || dpp8)
+		{
+			ops[0].kind = OperandKind::kVgpr;
+			ops[0].index = ext & 0xff;
+		}
+		if (sdwa)
+		{
+			ops[0].kind = ((ext >> 23) & 1) ? OperandKind::kSgpr : OperandKind::kVgpr;
+			ops[0].index = ext & 0xff;
+			if (ops[0].kind == OperandKind::kSgpr && ops[0].index > kLastSgpr)
+				ops[0].kind = OperandKind::kSpecialRegister;
+		}
+	}
+
+	Value *s[3] = { nullptr, nullptr, nullptr };
+	unsigned count = ins.source_count;
+	// The VOP2 forms with an implicit third value.
+	for (unsigned i = 0; i < count && i < 3; i++)
+	{
+		bool wide = false;
+		unsigned k = op3 & 0xff;
+		if (op3 < 0x100 && vopc_source_is_64(k, i))
+			wide = true;
+		if ((op3 == 0x2ff || op3 == 0x300 || op3 == 0x301) && i == 1)
+			wide = true;
+		if ((op3 == 0x176 || op3 == 0x177) && i == 2)
+			wide = true;
+		if ((op3 == 0x101 || (op3 >= 0x128 && op3 <= 0x12a)) && i == 2)
+			continue;  // a lane mask, read by its user
+		if (wide)
+		{
+			s[i] = src64(ops[i]);
+			if (!s[i])
+				return false;
+			continue;
+		}
+		s[i] = src(ops[i]);
+		if (!s[i])
+			return false;
+	}
+
+	if (dpp16 || dpp8)
+	{
+		// src0 comes from another lane of the subgroup.
+		Value *src_lane = nullptr;
+		Value *valid = cb(true);
+		Value *in_row = band(lane, c32(15));
+		Value *row_base = band(lane, c32(~15u));
+		bool bound_ctrl = false, fi = false;
+		uint32_t row_mask = 0xf, bank_mask = 0xf;
+		if (dpp8)
+		{
+			Value *idx = band(lane, c32(7));
+			Value *selv = band(lshr(c32(ext >> 8), mul(idx, c32(3))), c32(7));
+			src_lane = bor(band(lane, c32(~7u)), selv);
+			fi = ins.src[0].index == kDpp8Fi;
+		}
+		else
+		{
+			unsigned ctrl = (ext >> 8) & 0x1ff;
+			fi = (ext >> 18) & 1;
+			bound_ctrl = (ext >> 19) & 1;
+			bank_mask = (ext >> 24) & 0xf;
+			row_mask = (ext >> 28) & 0xf;
+			if (ctrl <= 0xff)
+			{
+				Value *q = band(lane, c32(3));
+				Value *selv = band(lshr(c32(ctrl), mul(q, c32(2))), c32(3));
+				src_lane = bor(band(lane, c32(~3u)), selv);
+			}
+			else if (ctrl >= 0x101 && ctrl <= 0x10f)
+			{
+				unsigned nsh = ctrl - 0x100;
+				Value *pos = add(in_row, c32(nsh));
+				valid = icmp(Instruction::ICMP_ULT, pos, c32(16));
+				src_lane = add(row_base, band(pos, c32(15)));
+			}
+			else if (ctrl >= 0x111 && ctrl <= 0x11f)
+			{
+				unsigned nsh = ctrl - 0x110;
+				valid = icmp(Instruction::ICMP_UGE, in_row, c32(nsh));
+				src_lane = add(row_base, band(sub(in_row, c32(nsh)), c32(15)));
+			}
+			else if (ctrl >= 0x121 && ctrl <= 0x12f)
+			{
+				unsigned nsh = ctrl - 0x120;
+				src_lane = add(row_base, band(sub(in_row, c32(nsh)), c32(15)));
+			}
+			else if (ctrl == 0x140)
+				src_lane = add(row_base, sub(c32(15), in_row));
+			else if (ctrl == 0x141)
+				src_lane = add(band(lane, c32(~7u)), sub(c32(7), band(lane, c32(7))));
+			else if (ctrl >= 0x150 && ctrl <= 0x15f)
+				src_lane = add(row_base, c32(ctrl - 0x150));
+			else if (ctrl >= 0x160 && ctrl <= 0x16f)
+				src_lane = add(row_base, bxor(in_row, c32(ctrl - 0x160)));
+			else
+				return refuse_at(ins, "a DPP lane pattern this door does not read");
+		}
+		Value *fetched = xbox("xbox.ReadLane.i32", t_i32(), { s[0], src_lane });
+		// A source lane whose bit is clear gives nothing (EXEC also holds a wave that is not full from the start).
+		if (!fi)
+		{
+			Value *src_active = nz(band(lshr(sel(icmp(Instruction::ICMP_ULT, src_lane, c32(32)), rs(kExecLo), rs(kExecHi)),
+			                                 band(src_lane, c32(31))),
+			                            c32(1)));
+			valid = b_and(valid, src_active);
+		}
+		Value *write_lane = cb(true);
+		if (row_mask != 0xf || bank_mask != 0xf)
+		{
+			Value *row = band(lshr(lane, c32(4)), c32(3));
+			Value *bank = band(lshr(lane, c32(2)), c32(3));
+			Value *row_on = nz(band(lshr(c32(row_mask), row), c32(1)));
+			Value *bank_on = nz(band(lshr(c32(bank_mask), bank), c32(1)));
+			write_lane = b_and(row_on, bank_on);
+		}
+		if (bound_ctrl)
+			s[0] = sel(valid, fetched, c32(0));
+		else
+		{
+			s[0] = fetched;
+			write_lane = b_and(write_lane, valid);
+		}
+		// The DPP word's own modifiers on src0 and src1 (floats).
+		bool neg0 = dpp16 && ((ext >> 20) & 1), abs0 = dpp16 && ((ext >> 21) & 1);
+		bool neg1 = dpp16 && ((ext >> 22) & 1), abs1 = dpp16 && ((ext >> 23) & 1);
+		if (abs0)
+			s[0] = band(s[0], c32(0x7fffffff));
+		if (neg0)
+			s[0] = bxor(s[0], c32(0x80000000u));
+		if (s[1] && abs1)
+			s[1] = band(s[1], c32(0x7fffffff));
+		if (s[1] && neg1)
+			s[1] = bxor(s[1], c32(0x80000000u));
+		// A lane that does not write keeps its destination: a select on the destination's old value.
+		if (ins.format == WalkFormat::kVopc)
+			return refuse_at(ins, "a compare taking its operand from another lane");
+		unsigned dst = ins.dst.index;
+		Value *old = rv(dst);
+		// Run the operation with the lane's own exec, then keep the old value where the lane does not write.
+		if (!valu(ins, op3, s, ops, dst, false, 0, false))
+			return false;
+		if (!(isa<ConstantInt>(write_lane) && cast<ConstantInt>(write_lane)->getUniqueInteger().getZExtValue() == 1))
+		{
+			Value *now = rv(dst);
+			wv_raw(dst, sel(write_lane, now, old));
+		}
+		return true;
+	}
+
+	if (sdwa)
+	{
+		// Byte or word selection of the sources, and of the part of the destination written.
+		auto pick = [&](Value *v, unsigned selv, bool sx) -> Value * {
+			if (selv <= 3)
+			{
+				Value *x = band(lshr(v, c32(8 * selv)), c32(0xff));
+				return sx ? ashr(shl(x, c32(24)), c32(24)) : x;
+			}
+			if (selv <= 5)
+			{
+				Value *x = band(lshr(v, c32(16 * (selv - 4))), c32(0xffff));
+				return sx ? ashr(shl(x, c32(16)), c32(16)) : x;
+			}
+			return v;
+		};
+		unsigned sel0 = (ext >> 16) & 7, sel1 = (ext >> 24) & 7;
+		bool sx0 = (ext >> 19) & 1, sx1 = (ext >> 27) & 1;
+		bool neg0 = (ext >> 20) & 1, abs0 = (ext >> 21) & 1, neg1 = (ext >> 28) & 1, abs1 = (ext >> 29) & 1;
+		if (ins.format == WalkFormat::kVop2 && ((ext >> 31) & 1))
+		{
+			ops[1].kind = OperandKind::kSgpr;
+			s[1] = src(ops[1]);
+			if (!s[1])
+				return false;
+		}
+		s[0] = pick(s[0], sel0, sx0);
+		if (s[1])
+			s[1] = pick(s[1], sel1, sx1);
+		if (abs0)
+			s[0] = band(s[0], c32(0x7fffffff));
+		if (neg0)
+			s[0] = bxor(s[0], c32(0x80000000u));
+		if (s[1] && abs1)
+			s[1] = band(s[1], c32(0x7fffffff));
+		if (s[1] && neg1)
+			s[1] = bxor(s[1], c32(0x80000000u));
+		if (ins.format == WalkFormat::kVopc)
+		{
+			unsigned sdst = (ext >> 15) & 1 ? ((ext >> 8) & 0x7f) : kVccLo;
+			return valu(ins, op3, s, ops, 0, true, sdst, false);
+		}
+		unsigned dst_sel = (ext >> 8) & 7, dst_unused = (ext >> 11) & 3;
+		if (((ext >> 13) & 1) || ((ext >> 14) & 3))
+			return refuse_at(ins, "an SDWA clamp or output modifier");
+		unsigned dst = ins.dst.index;
+		Value *old = rv(dst);
+		if (!valu(ins, op3, s, ops, dst, false, 0, false))
+			return false;
+		if (dst_sel != 6)
+		{
+			Value *now = rv(dst);
+			unsigned shift = dst_sel <= 3 ? 8 * dst_sel : 16 * (dst_sel - 4);
+			uint32_t field = dst_sel <= 3 ? 0xffu : 0xffffu;
+			Value *part = shl(band(now, c32(field)), c32(shift));
+			Value *rest;
+			if (dst_unused == 2)
+				rest = band(old, c32(~(field << shift)));
+			else if (dst_unused == 1)
+			{
+				// Sign of the written part fills the bits above it; below it, zeros.
+				unsigned top = shift + (dst_sel <= 3 ? 8 : 16);
+				Value *sign = band(lshr(now, c32(dst_sel <= 3 ? 7 : 15)), c32(1));
+				uint32_t above = top >= 32 ? 0 : (~0u << top);
+				rest = sel(nz(sign), c32(above), c32(0));
+			}
+			else
+				rest = c32(0);
+			wv_raw(dst, bor(part, rest));
+		}
+		return true;
+	}
+
+	unsigned dst = ins.has_destination ? ins.dst.index : 0;
+	bool sdst_valid = false;
+	unsigned sdst = 0;
+	if (ins.format == WalkFormat::kVopc)
+	{
+		sdst_valid = true;
+		sdst = kVccLo;
+	}
+	else if (vop3 && op3 < 0x100)
+	{
+		sdst_valid = true;
+		sdst = ins.dst.index;
+	}
+	return valu(ins, op3, s, ops, dst, sdst_valid, sdst, vop3);
+}
+
+// One vector operation in the VOP3 numbering. s[] holds the sources (32-bit words, or 64-bit values for the
+// wide operands); the lane mask operands are read here.
+bool Door::valu(const MInst &ins, unsigned op3, Value *s[3], const Operand ops[3], unsigned dst, bool sdst_valid,
+                unsigned sdst, bool vop3)
+{
+	uint8_t absm = vop3 ? ins.vop3.abs_or_neg_hi : 0;
+	uint8_t negm = vop3 ? ins.vop3.neg : 0;
+	bool clamp = vop3 && ins.vop3.clamp;
+	uint8_t omod = vop3 ? ins.vop3.omod_or_opsel_hi : 0;
+	uint8_t opsel = vop3 ? ins.vop3.op_sel : 0;
+
+	auto fsrc = [&](int i) -> Value * {
+		Value *v = as_f(s[i]);
+		if (absm & (1 << i))
+			v = dx(DXIL::Op::FAbs, t_f32(), t_f32(), { v });
+		if (negm & (1 << i))
+			v = emit(ctx.construct<UnaryOperator>(UnaryOperator::UnaryOps::FNeg, v));
+		return v;
+	};
+	auto fout = [&](Value *f) -> Value * {
+		if (omod == 1)
+			f = emit(ctx.construct<BinaryOperator>(f, cf(2.0f), Instruction::FMul));
+		else if (omod == 2)
+			f = emit(ctx.construct<BinaryOperator>(f, cf(4.0f), Instruction::FMul));
+		else if (omod == 3)
+			f = emit(ctx.construct<BinaryOperator>(f, cf(0.5f), Instruction::FMul));
+		if (clamp)
+			f = dx(DXIL::Op::Saturate, t_f32(), t_f32(), { f });
+		return as_i(f);
+	};
+	auto fbin = [&](Instruction::BinaryOps o, Value *a, Value *b) { return emit(ctx.construct<BinaryOperator>(a, b, o)); };
+	auto d1 = [&](DXIL::Op o, Value *a) { return dx(o, t_f32(), t_f32(), { a }); };
+	auto d2 = [&](DXIL::Op o, Value *a, Value *b) { return dx(o, t_f32(), t_f32(), { a, b }); };
+	auto i2 = [&](DXIL::Op o, Value *a, Value *b) { return dx(o, t_i32(), t_i32(), { a, b }); };
+	auto put = [&](Value *v) { wv(dst, v); return true; };
+	auto half_lo = [&](Value *v, int i) -> Value * {
+		// The 16-bit operand: the high half when op_sel says so.
+		if (opsel & (1 << i))
+			return lshr(v, c32(16));
+		return band(v, c32(0xffff));
+	};
+	auto h2f = [&](Value *v16) { return dx(DXIL::Op::LegacyF16ToF32, t_f32(), nullptr, { v16 }); };
+	auto f2h = [&](Value *f) { return dx(DXIL::Op::LegacyF32ToF16, t_i32(), nullptr, { f }); };
+	auto put16 = [&](Value *v16) {
+		// GFX10: a 16-bit result goes into one half; the other half is kept.
+		Value *old = rv(dst);
+		Value *r;
+		if (opsel & 8)
+			r = bor(band(old, c32(0xffff)), shl(band(v16, c32(0xffff)), c32(16)));
+		else
+			r = bor(band(old, c32(0xffff0000u)), band(v16, c32(0xffff)));
+		wv(dst, r);
+		return true;
+	};
+	auto fsrc16 = [&](int i) -> Value * {
+		Value *v = h2f(half_lo(s[i], i));
+		if (absm & (1 << i))
+			v = dx(DXIL::Op::FAbs, t_f32(), t_f32(), { v });
+		if (negm & (1 << i))
+			v = emit(ctx.construct<UnaryOperator>(UnaryOperator::UnaryOps::FNeg, v));
+		return v;
+	};
+	auto fout16 = [&](Value *f) -> Value * {
+		if (omod == 1)
+			f = fbin(Instruction::FMul, f, cf(2.0f));
+		else if (omod == 2)
+			f = fbin(Instruction::FMul, f, cf(4.0f));
+		else if (omod == 3)
+			f = fbin(Instruction::FMul, f, cf(0.5f));
+		if (clamp)
+			f = dx(DXIL::Op::Saturate, t_f32(), t_f32(), { f });
+		return f2h(f);
+	};
+	auto mask_operand = [&]() -> Operand {
+		if (vop3)
+			return ops[2];
+		Operand vcc;
+		vcc.kind = OperandKind::kSpecialRegister;
+		vcc.index = kVccLo;
+		return vcc;
+	};
+	auto carry_out_reg = [&]() -> unsigned { return vop3 ? ins.vop3.scalar_result : kVccLo; };
+
+	// ---- compares
+	if (op3 < 0x100)
+	{
+		unsigned k = op3;
+		bool cmpx = (k & 0x10) != 0;
+		unsigned base = k & ~0x10u;
+		Value *cond = nullptr;
+		auto fcmp_by = [&](unsigned c, Value *a, Value *b) -> Value * {
+			// F, LT, EQ, LE, GT, LG, GE, O, U, NGE, NLG, NGT, NLE, NEQ, NLT, TRU
+			static const Instruction::Predicate p[16] = {
+				Instruction::FCMP_FALSE, Instruction::FCMP_OLT, Instruction::FCMP_OEQ, Instruction::FCMP_OLE,
+				Instruction::FCMP_OGT, Instruction::FCMP_ONE, Instruction::FCMP_OGE, Instruction::FCMP_ORD,
+				Instruction::FCMP_UNO, Instruction::FCMP_ULT, Instruction::FCMP_UEQ, Instruction::FCMP_ULE,
+				Instruction::FCMP_UGT, Instruction::FCMP_UNE, Instruction::FCMP_UGE, Instruction::FCMP_TRUE
+			};
+			if (c == 0)
+				return cb(false);
+			if (c == 15)
+				return cb(true);
+			if (c == 7)
+				return b_and(fcmp(Instruction::FCMP_OEQ, a, a), fcmp(Instruction::FCMP_OEQ, b, b));
+			if (c == 8)
+				return b_or(fcmp(Instruction::FCMP_UNE, a, a), fcmp(Instruction::FCMP_UNE, b, b));
+			return fcmp(p[c], a, b);
+		};
+		auto icmp_by = [&](unsigned c, Value *a, Value *b, bool is_signed) -> Value * {
+			// F, LT, EQ, LE, GT, NE, GE, T
+			switch (c)
+			{
+			case 0: return cb(false);
+			case 1: return icmp(is_signed ? Instruction::ICMP_SLT : Instruction::ICMP_ULT, a, b);
+			case 2: return icmp(Instruction::ICMP_EQ, a, b);
+			case 3: return icmp(is_signed ? Instruction::ICMP_SLE : Instruction::ICMP_ULE, a, b);
+			case 4: return icmp(is_signed ? Instruction::ICMP_SGT : Instruction::ICMP_UGT, a, b);
+			case 5: return icmp(Instruction::ICMP_NE, a, b);
+			case 6: return icmp(is_signed ? Instruction::ICMP_SGE : Instruction::ICMP_UGE, a, b);
+			default: return cb(true);
+			}
+		};
+		if (base <= 0x0f)
+			cond = fcmp_by(base, fsrc(0), fsrc(1));
+		else if (base >= 0x80 && base <= 0x87)
+			cond = icmp_by(base - 0x80, s[0], s[1], true);
+		else if (base >= 0xc0 && base <= 0xc7)
+			cond = icmp_by(base - 0xc0, s[0], s[1], false);
+		else if (base >= 0xa0 && base <= 0xa7)
+			cond = icmp_by(base - 0xa0, s[0], s[1], true);
+		else if (base >= 0xe0 && base <= 0xe7)
+			cond = icmp_by(base - 0xe0, s[0], s[1], false);
+		else if (base == 0x88)
+		{
+			// v_cmp_class_f32: which kinds of float the value is, by the mask in src1.
+			Value *x = fsrc(0);
+			Value *bits = as_i(x);
+			Value *m = s[1];
+			Value *is_nan = fcmp(Instruction::FCMP_UNO, x, x);
+			Value *quiet = nz(band(bits, c32(0x00400000)));
+			Value *neg = nz(band(bits, c32(0x80000000u)));
+			Value *expo = band(lshr(bits, c32(23)), c32(0xff));
+			Value *mant = band(bits, c32(0x7fffff));
+			Value *is_inf = b_and(icmp(Instruction::ICMP_EQ, expo, c32(0xff)), icmp(Instruction::ICMP_EQ, mant, c32(0)));
+			Value *is_zero = icmp(Instruction::ICMP_EQ, band(bits, c32(0x7fffffff)), c32(0));
+			Value *is_den = b_and(icmp(Instruction::ICMP_EQ, expo, c32(0)), icmp(Instruction::ICMP_NE, mant, c32(0)));
+			Value *is_norm = b_and(icmp(Instruction::ICMP_NE, expo, c32(0)), icmp(Instruction::ICMP_NE, expo, c32(0xff)));
+			Value *pos = b_not(neg);
+			Value *kinds[10] = {
+				b_and(is_nan, b_not(quiet)), b_and(is_nan, quiet), b_and(is_inf, neg), b_and(is_norm, neg),
+				b_and(is_den, neg), b_and(is_zero, neg), b_and(is_zero, pos), b_and(is_den, pos),
+				b_and(is_norm, pos), b_and(is_inf, pos)
+			};
+			cond = cb(false);
+			for (unsigned i = 0; i < 10; i++)
+				cond = b_or(cond, b_and(kinds[i], nz(band(m, c32(1u << i)))));
+		}
+		else if ((base >= 0x89 && base <= 0x8e) || (base >= 0xa9 && base <= 0xae))
+		{
+			bool sgn = base < 0xa0;
+			unsigned c = (base & 7);  // 1 LT, 2 EQ, 3 LE, 4 GT, 5 NE, 6 GE
+			auto h = [&](int i) {
+				Value *x = half_lo(s[i], i);
+				return sgn ? ashr(shl(x, c32(16)), c32(16)) : x;
+			};
+			cond = icmp_by(c, h(0), h(1), sgn);
+		}
+		else if ((base >= 0xc8 && base <= 0xcf) || (base >= 0xe8 && base <= 0xef))
+		{
+			unsigned c = base >= 0xe8 ? base - 0xe8 + 8 : base - 0xc8;
+			cond = fcmp_by(c, fsrc16(0), fsrc16(1));
+		}
+		else
+			return refuse_at(ins, "a vector compare this door does not read");
+		if (cmpx)
+		{
+			write_mask(kExecLo, cond);
+			return true;
+		}
+		write_mask(sdst_valid ? sdst : kVccLo, cond);
+		return true;
+	}
+
+	switch (op3)
+	{
+	// ---- VOP2 (0x100 + n)
+	case 0x101:
+	{
+		Value *bit = mask_bit(mask_operand());
+		if (vop3)
+		{
+			// The VOP3 form takes float modifiers on its two values.
+			Value *a = (absm | negm) ? as_i(fsrc(0)) : s[0];
+			Value *b = (absm | negm) ? as_i(fsrc(1)) : s[1];
+			return put(sel(bit, b, a));
+		}
+		return put(sel(bit, s[1], s[0]));
+	}
+	case 0x103: return put(fout(fbin(Instruction::FAdd, fsrc(0), fsrc(1))));
+	case 0x104: return put(fout(fbin(Instruction::FSub, fsrc(0), fsrc(1))));
+	case 0x105: return put(fout(fbin(Instruction::FSub, fsrc(1), fsrc(0))));
+	case 0x107:
+	{
+		// Legacy multiply: 0 times anything is 0.
+		Value *a = fsrc(0), *b = fsrc(1);
+		Value *zero = b_or(fcmp(Instruction::FCMP_OEQ, a, cf(0.0f)), fcmp(Instruction::FCMP_OEQ, b, cf(0.0f)));
+		return put(fout(sel(zero, cf(0.0f), fbin(Instruction::FMul, a, b))));
+	}
+	case 0x108: return put(fout(fbin(Instruction::FMul, fsrc(0), fsrc(1))));
+	case 0x109:
+	case 0x10a:
+	case 0x10b:
+	case 0x10c:
+	{
+		bool sgn = op3 == 0x109 || op3 == 0x10a;
+		auto ext24 = [&](Value *v) {
+			return sgn ? sext64(ashr(shl(v, c32(8)), c32(8))) : zext64(band(v, c32(0xffffff)));
+		};
+		Value *p = mul(ext24(s[0]), ext24(s[1]));
+		return put(op3 == 0x109 || op3 == 0x10b ? lo32(p) : hi32(p));
+	}
+	case 0x10f: return put(fout(d2(DXIL::Op::FMin, fsrc(0), fsrc(1))));
+	case 0x110: return put(fout(d2(DXIL::Op::FMax, fsrc(0), fsrc(1))));
+	case 0x111: return put(i2(DXIL::Op::IMin, s[0], s[1]));
+	case 0x112: return put(i2(DXIL::Op::IMax, s[0], s[1]));
+	case 0x113: return put(i2(DXIL::Op::UMin, s[0], s[1]));
+	case 0x114: return put(i2(DXIL::Op::UMax, s[0], s[1]));
+	case 0x116: return put(lshr(s[1], band(s[0], c32(31))));
+	case 0x118: return put(ashr(s[1], band(s[0], c32(31))));
+	case 0x11a: return put(shl(s[1], band(s[0], c32(31))));
+	case 0x11b: return put(band(s[0], s[1]));
+	case 0x11c: return put(bor(s[0], s[1]));
+	case 0x11d: return put(bxor(s[0], s[1]));
+	case 0x11e: return put(bnot(bxor(s[0], s[1])));
+	case 0x11f:
+	case 0x12b:
+	{
+		// mac / fmac: the destination is the third value.
+		Value *acc = as_f(rv(dst));
+		if (op3 == 0x12b)
+			return put(fout(dx(DXIL::Op::Fma, t_f32(), t_f32(), { fsrc(0), fsrc(1), acc })));
+		return put(fout(fbin(Instruction::FAdd, fbin(Instruction::FMul, fsrc(0), fsrc(1)), acc)));
+	}
+	case 0x120:
+	case 0x12c:
+	{
+		// madmk / fmamk: src0 * K + src1, K the constant word.
+		Value *K = as_f(c32(ins.constant_word));
+		if (op3 == 0x12c)
+			return put(fout(dx(DXIL::Op::Fma, t_f32(), t_f32(), { fsrc(0), K, fsrc(1) })));
+		return put(fout(fbin(Instruction::FAdd, fbin(Instruction::FMul, fsrc(0), K), fsrc(1))));
+	}
+	case 0x121:
+	case 0x12d:
+	{
+		Value *K = as_f(c32(ins.constant_word));
+		if (op3 == 0x12d)
+			return put(fout(dx(DXIL::Op::Fma, t_f32(), t_f32(), { fsrc(0), fsrc(1), K })));
+		return put(fout(fbin(Instruction::FAdd, fbin(Instruction::FMul, fsrc(0), fsrc(1)), K)));
+	}
+	case 0x125: return put(add(s[0], s[1]));
+	case 0x126: return put(sub(s[0], s[1]));
+	case 0x127: return put(sub(s[1], s[0]));
+	case 0x128:
+	case 0x129:
+	case 0x12a:
+	{
+		Value *cin = zext64(zext(mask_bit(mask_operand())));
+		Value *a = zext64(s[0]), *b = zext64(s[1]);
+		Value *wide;
+		if (op3 == 0x128)
+			wide = add(add(a, b), cin);
+		else if (op3 == 0x129)
+			wide = sub(sub(a, b), cin);
+		else
+			wide = sub(sub(b, a), cin);
+		Value *carry = nz(hi32(wide));
+		put(lo32(wide));
+		write_mask(carry_out_reg(), carry);
+		return true;
+	}
+	case 0x12f:
+	{
+		// Two floats into two halves (round toward zero on the hardware; rounded to nearest here).
+		Value *lo = f2h(fsrc(0)), *hi = f2h(fsrc(1));
+		return put(bor(band(lo, c32(0xffff)), shl(hi, c32(16))));
+	}
+	case 0x132: return put16(fout16(fbin(Instruction::FAdd, fsrc16(0), fsrc16(1))));
+	case 0x133: return put16(fout16(fbin(Instruction::FSub, fsrc16(0), fsrc16(1))));
+	case 0x134: return put16(fout16(fbin(Instruction::FSub, fsrc16(1), fsrc16(0))));
+	case 0x135: return put16(fout16(fbin(Instruction::FMul, fsrc16(0), fsrc16(1))));
+	case 0x136:
+	{
+		Value *acc = h2f(band(rv(dst), c32(0xffff)));
+		return put16(fout16(dx(DXIL::Op::Fma, t_f32(), t_f32(), { fsrc16(0), fsrc16(1), acc })));
+	}
+	case 0x139: return put16(fout16(d2(DXIL::Op::FMax, fsrc16(0), fsrc16(1))));
+	case 0x13a: return put16(fout16(d2(DXIL::Op::FMin, fsrc16(0), fsrc16(1))));
+
+	// ---- VOP1 (0x180 + n)
+	case 0x180: return true;
+	case 0x181:
+		if (vop3 && (absm | negm))
+			return put(fout(fsrc(0)));
+		return put(s[0]);
+	case 0x182:
+	{
+		// The value of the first active lane, into a scalar register.
+		Value *exec_lo = rs(kExecLo);
+		Value *first = dx(DXIL::Op::FirstbitLo, t_i32(), t_i32(), { exec_lo });
+		if (wave != 32)
+		{
+			Value *hi_first = add(dx(DXIL::Op::FirstbitLo, t_i32(), t_i32(), { rs(kExecHi) }), c32(32));
+			first = sel(icmp(Instruction::ICMP_EQ, exec_lo, c32(0)), hi_first, first);
+		}
+		first = sel(icmp(Instruction::ICMP_SGE, first, c32(0)), first, c32(0));
+		Value *v = xbox("xbox.ReadLane.i32", t_i32(), { s[0], first });
+		ws(ins.dst.index, v);
+		return true;
+	}
+	case 0x185: return put(fout(conv(Instruction::SIToFP, t_f32(), s[0])));
+	case 0x186: return put(fout(conv(Instruction::UIToFP, t_f32(), s[0])));
+	case 0x187:
+	case 0x188:
+	{
+		// Float to integer: the hardware clamps to the integer's range and turns NaN into 0.
+		Value *x = fsrc(0);
+		bool sgn = op3 == 0x188;
+		Value *lo = cf(sgn ? -2147483648.0f : 0.0f);
+		Value *hi = cf(sgn ? 2147483520.0f : 4294967040.0f);
+		Value *c = d2(DXIL::Op::FMin, d2(DXIL::Op::FMax, x, lo), hi);
+		Value *v = conv(sgn ? Instruction::FPToSI : Instruction::FPToUI, t_i32(), c);
+		Value *over = fcmp(Instruction::FCMP_OGE, x, cf(sgn ? 2147483648.0f : 4294967296.0f));
+		v = sel(over, c32(sgn ? 0x7fffffffu : 0xffffffffu), v);
+		v = sel(fcmp(Instruction::FCMP_UNO, x, x), c32(0), v);
+		return put(v);
+	}
+	case 0x18a: return put(bor(band(rv(dst), c32(0xffff0000u)), band(f2h(fsrc(0)), c32(0xffff))));
+	case 0x18b:
+	{
+		Value *v = h2f(half_lo(s[0], 0));
+		if (absm & 1)
+			v = dx(DXIL::Op::FAbs, t_f32(), t_f32(), { v });
+		if (negm & 1)
+			v = emit(ctx.construct<UnaryOperator>(UnaryOperator::UnaryOps::FNeg, v));
+		return put(fout(v));
+	}
+	case 0x18c:
+	{
+		Value *f = d1(DXIL::Op::Round_ni, fbin(Instruction::FAdd, fsrc(0), cf(0.5f)));
+		return put(conv(Instruction::FPToSI, t_i32(), f));
+	}
+	case 0x18d: return put(conv(Instruction::FPToSI, t_i32(), d1(DXIL::Op::Round_ni, fsrc(0))));
+	case 0x191: case 0x192: case 0x193: case 0x194:
+	{
+		unsigned byte = op3 - 0x191;
+		return put(fout(conv(Instruction::UIToFP, t_f32(), band(lshr(s[0], c32(8 * byte)), c32(0xff)))));
+	}
+	case 0x1a0: return put(fout(d1(DXIL::Op::Frc, fsrc(0))));
+	case 0x1a1: return put(fout(d1(DXIL::Op::Round_z, fsrc(0))));
+	case 0x1a2: return put(fout(d1(DXIL::Op::Round_pi, fsrc(0))));
+	case 0x1a3: return put(fout(d1(DXIL::Op::Round_ne, fsrc(0))));
+	case 0x1a4: return put(fout(d1(DXIL::Op::Round_ni, fsrc(0))));
+	case 0x1a5: return put(fout(d1(DXIL::Op::Exp, fsrc(0))));
+	case 0x1a7: return put(fout(d1(DXIL::Op::Log, fsrc(0))));
+	case 0x1aa:
+	case 0x1ab: return put(fout(fbin(Instruction::FDiv, cf(1.0f), fsrc(0))));
+	case 0x1ae: return put(fout(d1(DXIL::Op::Rsqrt, fsrc(0))));
+	case 0x1b3: return put(fout(d1(DXIL::Op::Sqrt, fsrc(0))));
+	case 0x1b5:
+	case 0x1b6:
+	{
+		// The hardware's sine and cosine take turns, not radians.
+		Value *x = fbin(Instruction::FMul, fsrc(0), cf(6.28318530717958647692f));
+		return put(fout(d1(op3 == 0x1b5 ? DXIL::Op::Sin : DXIL::Op::Cos, x)));
+	}
+	case 0x1b7: return put(bnot(s[0]));
+	case 0x1b8: return put(dx(DXIL::Op::Bfrev, t_i32(), t_i32(), { s[0] }));
+	case 0x1b9: return put(dx(DXIL::Op::FirstbitHi, t_i32(), t_i32(), { s[0] }));
+	case 0x1ba: return put(dx(DXIL::Op::FirstbitLo, t_i32(), t_i32(), { s[0] }));
+	case 0x1bb: return put(dx(DXIL::Op::FirstbitSHi, t_i32(), t_i32(), { s[0] }));
+	case 0x1bf:
+	{
+		// frexp exponent.
+		Value *x = fsrc(0);
+		Value *bits = as_i(x);
+		Value *e = band(lshr(bits, c32(23)), c32(0xff));
+		Value *special = b_or(icmp(Instruction::ICMP_EQ, e, c32(0xff)), fcmp(Instruction::FCMP_OEQ, x, cf(0.0f)));
+		Value *v = sub(e, c32(126));
+		return put(sel(special, c32(0), v));
+	}
+	case 0x1c0:
+	{
+		Value *x = fsrc(0);
+		Value *bits = as_i(x);
+		Value *e = band(lshr(bits, c32(23)), c32(0xff));
+		Value *special = b_or(icmp(Instruction::ICMP_EQ, e, c32(0xff)), fcmp(Instruction::FCMP_OEQ, x, cf(0.0f)));
+		Value *m = bor(band(bits, c32(0x807fffffu)), c32(126u << 23));
+		return put(fout(sel(special, x, as_f(m))));
+	}
+	case 0x1d0: return put16(f2h(conv(Instruction::UIToFP, t_f32(), half_lo(s[0], 0))));
+	case 0x1d1: return put16(f2h(conv(Instruction::SIToFP, t_f32(), ashr(shl(half_lo(s[0], 0), c32(16)), c32(16)))));
+	case 0x1d2: return put16(conv(Instruction::FPToUI, t_i32(), d2(DXIL::Op::FMax, fsrc16(0), cf(0.0f))));
+	case 0x1d3: return put16(conv(Instruction::FPToSI, t_i32(), fsrc16(0)));
+	case 0x1d4: return put16(fout16(fbin(Instruction::FDiv, cf(1.0f), fsrc16(0))));
+	case 0x1d5: return put16(fout16(d1(DXIL::Op::Sqrt, fsrc16(0))));
+	case 0x1d6: return put16(fout16(d1(DXIL::Op::Rsqrt, fsrc16(0))));
+	case 0x1d7: return put16(fout16(d1(DXIL::Op::Log, fsrc16(0))));
+	case 0x1d8: return put16(fout16(d1(DXIL::Op::Exp, fsrc16(0))));
+	case 0x1db: return put16(fout16(d1(DXIL::Op::Round_ni, fsrc16(0))));
+	case 0x1dc: return put16(fout16(d1(DXIL::Op::Round_pi, fsrc16(0))));
+	case 0x1dd: return put16(fout16(d1(DXIL::Op::Round_z, fsrc16(0))));
+	case 0x1de: return put16(fout16(d1(DXIL::Op::Round_ne, fsrc16(0))));
+	case 0x1df: return put16(fout16(d1(DXIL::Op::Frc, fsrc16(0))));
+	case 0x1e5:
+	{
+		// v_swap_b32: the two registers trade values.
+		if (ops[0].kind != OperandKind::kVgpr)
+			return refuse_at(ins, "v_swap with a source that is not a vector register");
+		Value *a = rv(ops[0].index), *b = rv(dst);
+		wv(dst, a);
+		wv(ops[0].index, b);
+		return true;
+	}
+
+	// ---- VOP3 only
+	case 0x141: return put(fout(fbin(Instruction::FAdd, fbin(Instruction::FMul, fsrc(0), fsrc(1)), fsrc(2))));
+	case 0x140: case 0x14b: return put(fout(dx(DXIL::Op::Fma, t_f32(), t_f32(), { fsrc(0), fsrc(1), fsrc(2) })));
+	case 0x142:
+	case 0x143:
+	{
+		bool sgn = op3 == 0x142;
+		auto ext24 = [&](Value *v) { return sgn ? ashr(shl(v, c32(8)), c32(8)) : band(v, c32(0xffffff)); };
+		return put(add(mul(ext24(s[0]), ext24(s[1])), s[2]));
+	}
+	case 0x148:
+	case 0x149:
+	{
+		Value *off = band(s[1], c32(31)), *width = band(s[2], c32(31));
+		Value *r = band(lshr(s[0], off), sub(shl(c32(1), width), c32(1)));
+		if (op3 == 0x149)
+		{
+			Value *sh = band(sub(c32(32), width), c32(31));
+			r = ashr(shl(r, sh), sh);
+		}
+		return put(sel(icmp(Instruction::ICMP_EQ, width, c32(0)), c32(0), r));
+	}
+	case 0x14a: return put(bor(band(s[0], s[1]), band(bnot(s[0]), s[2])));
+	case 0x14e:
+	{
+		Value *w = pair64(s[1], s[0]);
+		return put(lo32(lshr(w, zext64(band(s[2], c32(31))))));
+	}
+	case 0x14f: return put(lo32(lshr(pair64(s[1], s[0]), zext64(mul(band(s[2], c32(3)), c32(8))))));
+	case 0x151: return put(fout(xbox("xbox.Min3_F32", t_f32(), { fsrc(0), fsrc(1), fsrc(2) })));
+	case 0x154: return put(fout(xbox("xbox.Max3_F32", t_f32(), { fsrc(0), fsrc(1), fsrc(2) })));
+	case 0x157: return put(fout(xbox("xbox.Med3_F32", t_f32(), { fsrc(0), fsrc(1), fsrc(2) })));
+	case 0x153: return put(xbox("xbox.Min3_U32", t_i32(), { s[0], s[1], s[2] }));
+	case 0x156: return put(xbox("xbox.Max3_U32", t_i32(), { s[0], s[1], s[2] }));
+	case 0x159: return put(xbox("xbox.Med3_U32", t_i32(), { s[0], s[1], s[2] }));
+	case 0x152: return put(i2(DXIL::Op::IMin, i2(DXIL::Op::IMin, s[0], s[1]), s[2]));
+	case 0x155: return put(i2(DXIL::Op::IMax, i2(DXIL::Op::IMax, s[0], s[1]), s[2]));
+	case 0x158:
+	{
+		Value *lo = i2(DXIL::Op::IMin, s[0], s[1]), *hi = i2(DXIL::Op::IMax, s[0], s[1]);
+		return put(i2(DXIL::Op::IMax, lo, i2(DXIL::Op::IMin, hi, s[2])));
+	}
+	case 0x15d:
+	{
+		Value *d = sub(s[0], s[1]);
+		Value *ad = sel(icmp(Instruction::ICMP_UGE, s[0], s[1]), d, sub(s[1], s[0]));
+		return put(add(ad, s[2]));
+	}
+	case 0x15f: return put(fout(fbin(Instruction::FDiv, fsrc(2), fsrc(1))));  // div_fixup: the exact quotient
+	case 0x16d:
+	{
+		// div_scale: the hardware scales only far outside the normal range; the quotient is taken exactly at the
+		// fixup, so the value passes as it is and no scaling is flagged.
+		put(as_i(fsrc(0)));
+		write_mask(ins.vop3.scalar_result, cb(false));
+		return true;
+	}
+	case 0x16f: return put(fout(dx(DXIL::Op::Fma, t_f32(), t_f32(), { fsrc(0), fsrc(1), fsrc(2) })));
+	case 0x169: return put(mul(s[0], s[1]));
+	case 0x16a: return put(hi32(mul(zext64(s[0]), zext64(s[1]))));
+	case 0x16b: return put(mul(s[0], s[1]));
+	case 0x16c: return put(hi32(mul(sext64(s[0]), sext64(s[1]))));
+	case 0x176:
+	case 0x177:
+	{
+		bool sgn = op3 == 0x177;
+		Value *p = mul(sgn ? sext64(s[0]) : zext64(s[0]), sgn ? sext64(s[1]) : zext64(s[1]));
+		Value *r = add(p, s[2]);
+		Value *carry;
+		if (sgn)
+			carry = cb(false);
+		else
+			carry = icmp(Instruction::ICMP_ULT, r, s[2]);
+		wv(dst, lo32(r));
+		wv(dst + 1, hi32(r));
+		write_mask(ins.vop3.scalar_result, carry);
+		return true;
+	}
+	case 0x178: return put(bxor(bxor(s[0], s[1]), s[2]));
+	case 0x2ff:
+	case 0x300:
+	case 0x301:
+	{
+		// v_lshlrev_b64 / v_lshrrev_b64 / v_ashrrev_i64: the 64-bit value in src1, shifted by src0.
+		Value *amount = zext64(band(s[0], c32(63)));
+		Value *r = op3 == 0x2ff ? shl(s[1], amount) : op3 == 0x300 ? lshr(s[1], amount) : ashr(s[1], amount);
+		wv(dst, lo32(r));
+		wv(dst + 1, hi32(r));
+		return true;
+	}
+	case 0x30f:
+	case 0x310:
+	case 0x319:
+	{
+		Value *a = zext64(s[0]), *b = zext64(s[1]);
+		Value *wide = op3 == 0x30f ? add(a, b) : op3 == 0x310 ? sub(a, b) : sub(b, a);
+		put(lo32(wide));
+		write_mask(ins.vop3.scalar_result, nz(hi32(wide)));
+		return true;
+	}
+	case 0x311:
+	{
+		Value *lo = half_lo(s[0], 0), *hi = half_lo(s[1], 1);
+		return put(bor(lo, shl(hi, c32(16))));
+	}
+	case 0x344:
+	{
+		// v_perm_b32: each result byte picked from the eight bytes of src0:src1, or a constant.
+		Value *data = pair64(s[1], s[0]);
+		Value *r = c32(0);
+		for (unsigned i = 0; i < 4; i++)
+		{
+			Value *selb = band(lshr(s[2], c32(8 * i)), c32(0xff));
+			Value *byte = band(lo32(lshr(data, zext64(mul(band(selb, c32(7)), c32(8))))), c32(0xff));
+			// Selectors 8..11: the sign bit of bytes 1, 3, 5 and 7, repeated; 12: zero; 13 and above: 0xff.
+			Value *s8 = mul(band(lo32(lshr(data, c64(15))), c32(1)), c32(0xff));
+			Value *s9 = mul(band(lo32(lshr(data, c64(31))), c32(1)), c32(0xff));
+			Value *s10 = mul(band(lo32(lshr(data, c64(47))), c32(1)), c32(0xff));
+			Value *s11 = mul(band(lo32(lshr(data, c64(63))), c32(1)), c32(0xff));
+			Value *v = byte;
+			v = sel(icmp(Instruction::ICMP_EQ, selb, c32(8)), s8, v);
+			v = sel(icmp(Instruction::ICMP_EQ, selb, c32(9)), s9, v);
+			v = sel(icmp(Instruction::ICMP_EQ, selb, c32(10)), s10, v);
+			v = sel(icmp(Instruction::ICMP_EQ, selb, c32(11)), s11, v);
+			v = sel(icmp(Instruction::ICMP_EQ, selb, c32(12)), c32(0), v);
+			v = sel(icmp(Instruction::ICMP_UGE, selb, c32(13)), c32(0xff), v);
+			r = bor(r, shl(v, c32(8 * i)));
+		}
+		return put(r);
+	}
+	case 0x345: return put(add(bxor(s[0], s[1]), s[2]));
+	case 0x346: return put(add(shl(s[0], band(s[1], c32(31))), s[2]));
+	case 0x347: return put(shl(add(s[0], s[1]), band(s[2], c32(31))));
+	case 0x34b:
+		return put16(fout16(dx(DXIL::Op::Fma, t_f32(), t_f32(), { fsrc16(0), fsrc16(1), fsrc16(2) })));
+	case 0x360:
+	{
+		// v_readlane_b32: one lane's value into a scalar register.
+		Value *l = band(s[1], c32(wave == 32 ? 31 : 63));
+		ws(ins.dst.index, xbox("xbox.ReadLane.i32", t_i32(), { s[0], l }));
+		return true;
+	}
+	case 0x361:
+	{
+		// v_writelane_b32: one lane gets the value, whatever EXEC says.
+		Value *l = band(s[1], c32(wave == 32 ? 31 : 63));
+		Value *old = rv(dst);
+		wv_raw(dst, sel(icmp(Instruction::ICMP_EQ, lane, l), s[0], old));
+		return true;
+	}
+	case 0x362:
+	{
+		// ldexp: x * 2^n, in two steps so that large exponents stay exact.
+		Value *x = fsrc(0);
+		Value *n = i2(DXIL::Op::IMax, i2(DXIL::Op::IMin, s[1], c32(300)), c32(uint32_t(-300)));
+		Value *h = ashr(n, c32(1));
+		Value *r = sub(n, h);
+		auto pow2 = [&](Value *e) {
+			Value *ec = i2(DXIL::Op::IMax, i2(DXIL::Op::IMin, e, c32(127)), c32(uint32_t(-126)));
+			return as_f(shl(add(ec, c32(127)), c32(23)));
+		};
+		return put(fout(fbin(Instruction::FMul, fbin(Instruction::FMul, x, pow2(h)), pow2(r))));
+	}
+	case 0x363: return put(shl(sub(shl(c32(1), band(s[0], c32(31))), c32(1)), band(s[1], c32(31))));
+	case 0x364: return put(add(dx(DXIL::Op::Countbits, t_i32(), t_i32(), { s[0] }), s[1]));
+	case 0x365:
+	case 0x366:
+	{
+		// v_mbcnt: the number of mask bits below this lane, in the low or high half of the wave.
+		Value *below;
+		if (op3 == 0x365)
+		{
+			Value *l = i2(DXIL::Op::UMin, lane, c32(32));
+			Value *m = sel(icmp(Instruction::ICMP_UGE, l, c32(32)), c32(~0u), sub(shl(c32(1), band(l, c32(31))), c32(1)));
+			below = band(s[0], m);
+		}
+		else
+		{
+			Value *l = sel(icmp(Instruction::ICMP_UGE, lane, c32(32)), sub(lane, c32(32)), c32(0));
+			Value *m = sub(shl(c32(1), band(l, c32(31))), c32(1));
+			below = band(s[0], m);
+		}
+		return put(add(dx(DXIL::Op::Countbits, t_i32(), t_i32(), { below }), s[1]));
+	}
+	case 0x368:
+	case 0x369:
+	{
+		bool sgn = op3 == 0x368;
+		auto norm = [&](Value *f) -> Value * {
+			Value *c = sgn ? d2(DXIL::Op::FMin, d2(DXIL::Op::FMax, f, cf(-1.0f)), cf(1.0f)) : dx(DXIL::Op::Saturate, t_f32(), t_f32(), { f });
+			Value *scaled = fbin(Instruction::FMul, c, cf(sgn ? 32767.0f : 65535.0f));
+			Value *rounded = d1(DXIL::Op::Round_ne, scaled);
+			return band(conv(sgn ? Instruction::FPToSI : Instruction::FPToUI, t_i32(), rounded), c32(0xffff));
+		};
+		return put(bor(norm(fsrc(0)), shl(norm(fsrc(1)), c32(16))));
+	}
+	case 0x36a: return put(bor(band(i2(DXIL::Op::UMin, s[0], c32(0xffff)), c32(0xffff)), shl(i2(DXIL::Op::UMin, s[1], c32(0xffff)), c32(16))));
+	case 0x36b:
+	{
+		auto c16 = [&](Value *v) {
+			return band(i2(DXIL::Op::IMax, i2(DXIL::Op::IMin, v, c32(32767)), c32(uint32_t(-32768))), c32(0xffff));
+		};
+		return put(bor(c16(s[0]), shl(c16(s[1]), c32(16))));
+	}
+	case 0x36d: return put(add(add(s[0], s[1]), s[2]));
+	case 0x36f: return put(bor(shl(s[0], band(s[1], c32(31))), s[2]));
+	case 0x371: return put(bor(band(s[0], s[1]), s[2]));
+	case 0x372: return put(bor(bor(s[0], s[1]), s[2]));
+	case 0x373: return put(add(mul(band(s[0], c32(0xffff)), band(s[1], c32(0xffff))), s[2]));
+	case 0x375: return put(add(mul(ashr(shl(s[0], c32(16)), c32(16)), ashr(shl(s[1], c32(16)), c32(16))), s[2]));
+	case 0x376: return put(sub(s[0], s[1]));
+	case 0x37f: return put(add(s[0], s[1]));
+	case 0x303: return put16(add(half_lo(s[0], 0), half_lo(s[1], 1)));
+	case 0x304: return put16(sub(half_lo(s[0], 0), half_lo(s[1], 1)));
+	case 0x305: return put16(mul(half_lo(s[0], 0), half_lo(s[1], 1)));
+	case 0x307: return put16(lshr(half_lo(s[1], 1), band(half_lo(s[0], 0), c32(15))));
+	case 0x308: return put16(ashr(ashr(shl(half_lo(s[1], 1), c32(16)), c32(16)), band(half_lo(s[0], 0), c32(15))));
+	case 0x314: return put16(shl(half_lo(s[1], 1), band(half_lo(s[0], 0), c32(15))));
+	case 0x309: return put16(i2(DXIL::Op::UMax, half_lo(s[0], 0), half_lo(s[1], 1)));
+	case 0x30b: return put16(i2(DXIL::Op::UMin, half_lo(s[0], 0), half_lo(s[1], 1)));
+	case 0x30a:
+	case 0x30c:
+	{
+		Value *a = ashr(shl(half_lo(s[0], 0), c32(16)), c32(16)), *b = ashr(shl(half_lo(s[1], 1), c32(16)), c32(16));
+		return put16(i2(op3 == 0x30a ? DXIL::Op::IMax : DXIL::Op::IMin, a, b));
+	}
+	case 0x30d: return put16(add(half_lo(s[0], 0), half_lo(s[1], 1)));
+	case 0x30e: return put16(sub(half_lo(s[0], 0), half_lo(s[1], 1)));
+	case 0x340: return put16(add(mul(half_lo(s[0], 0), half_lo(s[1], 1)), half_lo(s[2], 2)));
+	case 0x351: return put16(fout16(xbox("xbox.Min3_F32", t_f32(), { fsrc16(0), fsrc16(1), fsrc16(2) })));
+	case 0x354: return put16(fout16(xbox("xbox.Max3_F32", t_f32(), { fsrc16(0), fsrc16(1), fsrc16(2) })));
+	case 0x357: return put16(fout16(xbox("xbox.Med3_F32", t_f32(), { fsrc16(0), fsrc16(1), fsrc16(2) })));
+	case 0x377:
+	case 0x378:
+		return refuse_at(ins, "a lane permute across 16 lanes (v_permlane16)");
+	case 0x15e:
+	{
+		// v_cvt_pk_u8_f32: one float to one byte at a byte place of src2.
+		Value *byte_index = band(s[1], c32(3));
+		Value *v = band(conv(Instruction::FPToUI, t_i32(), d2(DXIL::Op::FMin, d2(DXIL::Op::FMax, d1(DXIL::Op::Round_ne, fsrc(0)), cf(0.0f)), cf(255.0f))), c32(0xff));
+		Value *shift = mul(byte_index, c32(8));
+		Value *keep = band(s[2], bnot(shl(c32(0xff), shift)));
+		return put(bor(keep, shl(v, shift)));
+	}
+	case 0x150: case 0x144: case 0x145: case 0x146: case 0x147:
+		return refuse_at(ins, "a cube-map coordinate instruction");
+	default:
+		break;
+	}
+	return refuse_at(ins, "a vector operation this door does not read");
+}
+
+// ---------------------------------------------------------------------------------------------------- the group's memory
+
+// A word of the memory the thread group shares, by byte address. The hardware drops a write outside the share and
+// reads 0 there. An address outside lands on the spare word behind the share (when the share fills the PC's whole
+// 64 KiB there is none, and it lands on the share's last word), and a read there gives 0.
+Value *Door::lds_pointer(Value *byte, Value **inside)
+{
+	Value *word = lshr(byte, c32(2));
+	Value *in_share = icmp(Instruction::ICMP_ULT, word, c32(lds_words));
+	if (inside)
+		*inside = in_share;
+	Value *index = sel(in_share, word, c32(lds_spare ? lds_words : lds_words - 1));
+	return emit(ctx.construct<GetElementPtrInst>(PointerType::get(t_i32(), uint32_t(DXIL::AddressSpace::GroupShared)),
+	                                             Vector<Value *>{ lds, c32(0), index }, true));
+}
+
+Value *Door::lds_load(Value *byte)
+{
+	Value *inside = nullptr;
+	Value *p = lds_pointer(byte, &inside);
+	Value *v = emit(ctx.construct<LoadInst>(t_i32(), p));
+	return sel(inside, v, c32(0));
+}
+
+void Door::lds_store(Value *byte, Value *v)
+{
+	emit(ctx.construct<StoreInst>(lds_pointer(byte, nullptr), v));
+}
+
+bool Door::emit_ds(const MInst &ins)
+{
+	const DsFields &d = ins.ds;
+	const unsigned op = ins.opcode;
+	if (d.gds)
+		return refuse_at(ins, "an access to the global data share");
+	if (op == 0x14)
+		return true;  // ds_nop
+	const uint32_t off16 = d.offset0 | (d.offset1 << 8);
+
+	if (op == 0x35 || op == 0xb3)
+	{
+		// Lanes trading values through the share's crossbar; no memory is touched. A source lane whose bit is
+		// clear gives 0.
+		Value *src_lane = nullptr;
+		if (op == 0x35)
+		{
+			if (off16 >= 0xc000)
+				return refuse_at(ins, "a swizzle in its rotate or FFT mode");
+			if (off16 & 0x8000)
+			{
+				// Each lane of a group of four takes the lane its two bits name.
+				Value *pick = band(lshr(c32(off16 & 0xff), shl(band(lane, c32(3)), c32(1))), c32(3));
+				src_lane = bor(band(lane, c32(~3u)), pick);
+			}
+			else
+			{
+				// Within each 32 lanes: ((lane & and) | or) ^ xor.
+				uint32_t and_mask = off16 & 0x1f, or_mask = (off16 >> 5) & 0x1f, xor_mask = (off16 >> 10) & 0x1f;
+				Value *j = bxor(bor(band(lane, c32(and_mask)), c32(or_mask)), c32(xor_mask));
+				src_lane = bor(band(lane, c32(~31u)), j);
+			}
+		}
+		else
+			src_lane = band(lshr(add(rv(d.addr), c32(off16)), c32(2)), c32(wave == 32 ? 31 : 63));
+		Value *v = xbox("xbox.ReadLane.i32", t_i32(), { rv(d.data0), src_lane });
+		Value *mask = wave == 32 ? rs(kExecLo) :
+		                           sel(icmp(Instruction::ICMP_ULT, src_lane, c32(32)), rs(kExecLo), rs(kExecHi));
+		Value *on = nz(band(lshr(mask, band(src_lane, c32(31))), c32(1)));
+		wv(d.vdst, sel(on, v, c32(0)));
+		return true;
+	}
+
+	if (!lds)
+		return refuse_at(ins, "an access to the memory the group shares, which the program does not reserve");
+	Value *base = rv(d.addr);
+	auto plus = [&](Value *a, uint32_t bytes) -> Value * { return bytes ? add(a, c32(bytes)) : a; };
+
+	switch (op)
+	{
+	case 0x36:
+	case 0x76:
+	case 0xfe:
+	case 0xff:
+	{
+		const unsigned n = op == 0x36 ? 1 : op == 0x76 ? 2 : op == 0xfe ? 3 : 4;
+		Value *a = plus(base, off16);
+		Value *v[4];
+		for (unsigned i = 0; i < n; i++)
+			v[i] = lds_load(plus(a, 4 * i));
+		for (unsigned i = 0; i < n; i++)
+			wv(d.vdst + i, v[i]);
+		return true;
+	}
+	case 0x37:
+	case 0x38:
+	case 0x77:
+	case 0x78:
+	{
+		// Two places, each at its own offset in units of the size read (64 times that for the st64 forms).
+		const bool wide = op == 0x77 || op == 0x78;
+		const uint32_t unit = (wide ? 8u : 4u) * (op == 0x38 || op == 0x78 ? 64u : 1u);
+		const unsigned n = wide ? 2 : 1;
+		Value *v[4];
+		for (unsigned k = 0; k < 2; k++)
+		{
+			Value *a = plus(base, (k ? d.offset1 : d.offset0) * unit);
+			for (unsigned i = 0; i < n; i++)
+				v[k * n + i] = lds_load(plus(a, 4 * i));
+		}
+		for (unsigned i = 0; i < 2 * n; i++)
+			wv(d.vdst + i, v[i]);
+		return true;
+	}
+	case 0x39:
+	case 0x3a:
+	case 0x3b:
+	case 0x3c:
+	{
+		Value *a = plus(base, off16);
+		Value *w = lds_load(band(a, c32(~3u)));
+		Value *v = lshr(w, shl(band(a, c32(3)), c32(3)));
+		if (op == 0x39)
+			v = ashr(shl(v, c32(24)), c32(24));
+		else if (op == 0x3a)
+			v = band(v, c32(0xff));
+		else if (op == 0x3b)
+			v = ashr(shl(v, c32(16)), c32(16));
+		else
+			v = band(v, c32(0xffff));
+		wv(d.vdst, v);
+		return true;
+	}
+	default:
+		break;
+	}
+
+	// Writes and atomics: only the lanes whose bit is set.
+	struct Write
+	{
+		Value *byte;
+		Value *value;
+	};
+	Write w[8];
+	unsigned nw = 0;
+	switch (op)
+	{
+	case 0x0d:
+	case 0x4d:
+	case 0xde:
+	case 0xdf:
+	{
+		const unsigned n = op == 0x0d ? 1 : op == 0x4d ? 2 : op == 0xde ? 3 : 4;
+		Value *a = plus(base, off16);
+		for (unsigned i = 0; i < n; i++)
+			w[nw++] = { plus(a, 4 * i), rv(d.data0 + i) };
+		break;
+	}
+	case 0x0e:
+	case 0x0f:
+	case 0x4e:
+	case 0x4f:
+	{
+		const bool wide = op == 0x4e || op == 0x4f;
+		const uint32_t unit = (wide ? 8u : 4u) * (op == 0x0f || op == 0x4f ? 64u : 1u);
+		const unsigned n = wide ? 2 : 1;
+		for (unsigned k = 0; k < 2; k++)
+		{
+			Value *a = plus(base, (k ? d.offset1 : d.offset0) * unit);
+			const unsigned src = k ? d.data1 : d.data0;
+			for (unsigned i = 0; i < n; i++)
+				w[nw++] = { plus(a, 4 * i), rv(src + i) };
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	if (nw)
+	{
+		BasicBlock *cont = nullptr;
+		guard_begin(&cont);
+		for (unsigned i = 0; i < nw; i++)
+			lds_store(w[i].byte, w[i].value);
+		guard_end(cont);
+		return true;
+	}
+
+	if (op == 0x1e || op == 0x1f)
+	{
+		// One byte or one half of a word: cleared, then set, each in one indivisible step, so that what other
+		// lanes write into the rest of the same word stays.
+		Value *a = plus(base, off16);
+		Value *shift = shl(band(a, c32(3)), c32(3));
+		const uint32_t field = op == 0x1e ? 0xffu : 0xffffu;
+		Value *keep = bnot(shl(c32(field), shift));
+		Value *bits = shl(band(rv(d.data0), c32(field)), shift);
+		BasicBlock *cont = nullptr;
+		guard_begin(&cont);
+		Value *p = lds_pointer(band(a, c32(~3u)), nullptr);
+		emit(ctx.construct<AtomicRMWInst>(t_i32(), p, keep, AtomicRMWInst::BinOp::And));
+		emit(ctx.construct<AtomicRMWInst>(t_i32(), p, bits, AtomicRMWInst::BinOp::Or));
+		guard_end(cont);
+		return true;
+	}
+
+	AtomicRMWInst::BinOp bop = AtomicRMWInst::BinOp::Invalid;
+	bool cmpst = false;
+	switch (op)
+	{
+	case 0x00: case 0x20: bop = AtomicRMWInst::BinOp::Add; break;
+	case 0x01: case 0x21: bop = AtomicRMWInst::BinOp::Sub; break;
+	case 0x05: case 0x25: bop = AtomicRMWInst::BinOp::Min; break;
+	case 0x06: case 0x26: bop = AtomicRMWInst::BinOp::Max; break;
+	case 0x07: case 0x27: bop = AtomicRMWInst::BinOp::UMin; break;
+	case 0x08: case 0x28: bop = AtomicRMWInst::BinOp::UMax; break;
+	case 0x09: case 0x29: bop = AtomicRMWInst::BinOp::And; break;
+	case 0x0a: case 0x2a: bop = AtomicRMWInst::BinOp::Or; break;
+	case 0x0b: case 0x2b: bop = AtomicRMWInst::BinOp::Xor; break;
+	case 0x2d: bop = AtomicRMWInst::BinOp::Xchg; break;
+	case 0x10: case 0x30: cmpst = true; break;
+	default:
+		return refuse_at(ins, "an operation on the group's memory this door does not read");
+	}
+	const bool returns = op >= 0x20;
+	Value *a = plus(base, off16);
+	Value *data = rv(d.data0);
+	// ds_cmpst: DATA is the value compared, DATA2 the value stored (the reverse of the buffer compare-swap).
+	Value *data2 = cmpst ? rv(d.data1) : nullptr;
+	BasicBlock *cont = nullptr;
+	guard_begin(&cont);
+	Value *inside = nullptr;
+	Value *p = lds_pointer(a, &inside);
+	Value *old;
+	if (cmpst)
+		old = emit(ctx.construct<AtomicCmpXchgInst>(p, data, data2, t_i32()));
+	else
+		old = emit(ctx.construct<AtomicRMWInst>(t_i32(), p, data, bop));
+	if (returns)
+		wv_raw(d.vdst, sel(inside, old, c32(0)));
+	guard_end(cont);
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------------------- buffers
+
+bool Door::emit_mubuf(const MInst &ins, bool typed_format, uint32_t)
+{
+	const bool mtbuf = ins.format == WalkFormat::kMtbuf;
+	const unsigned op = ins.opcode;
+	uint32_t inst_offset, vaddr, vdata, srsrc, soffset_code;
+	bool offen, idxen, glc, tfe, to_lds = false;
+	if (mtbuf)
+	{
+		const MtbufFields &m = ins.mtbuf;
+		inst_offset = m.offset;
+		offen = m.offen;
+		idxen = m.idxen;
+		glc = m.glc;
+		tfe = m.tfe;
+		vaddr = m.vaddr;
+		vdata = m.vdata;
+		srsrc = m.srsrc;
+		soffset_code = m.soffset;
+	}
+	else
+	{
+		const MubufFields &m = ins.mubuf;
+		if (op == 0x71 || op == 0x72)
+			return true;  // buffer_gl0_inv / buffer_gl1_inv: cache invalidations; the PC orders memory at its barriers
+		inst_offset = m.offset;
+		offen = m.offen;
+		idxen = m.idxen;
+		glc = m.glc;
+		tfe = m.tfe;
+		vaddr = m.vaddr;
+		vdata = m.vdata;
+		srsrc = m.srsrc;
+		soffset_code = m.soffset;
+		to_lds = m.lds;
+	}
+	if (tfe)
+		return refuse_at(ins, "a buffer access that also returns a fault flag");
+	if (to_lds)
+		return refuse_at(ins, "a buffer load straight into the memory the group shares");
+	if (mtbuf ? op >= 8 : ((op >= 0x80 && op <= 0x87) || op == 0x19 || op == 0x1b || (op >= 0x20 && op <= 0x27)))
+		return refuse_at(ins, "a buffer access with 16-bit data");
+
+	// The scalar offset: a register, the null register, or a constant.
+	Value *soff;
+	if (soffset_code == kNull)
+		soff = c32(0);
+	else if (soffset_code < 128)
+		soff = rs(soffset_code);
+	else
+	{
+		uint32_t v = 0;
+		if (!inline_constant(soffset_code, &v))
+			return refuse_at(ins, "a buffer offset given as a constant this door does not name");
+		soff = c32(v);
+	}
+
+	const bool is_store = typed_format ? (op >= 4 && op <= 7) : (op >= 0x18 && op <= 0x1f);
+	const bool is_atomic = !mtbuf && op >= 0x30 && op <= 0x60;
+	const unsigned first_reg = srsrc * 4;
+	Value *h = nullptr, *base = nullptr;
+	DXIL::ResourceType cls = DXIL::ResourceType::SRV;
+	if (!descriptor_handle(ins, first_reg, 4, (is_store || is_atomic) ? 3 : -1,
+	                       typed_format ? DXIL::ResourceKind::TypedBuffer : DXIL::ResourceKind::RawBuffer, &h, &cls,
+	                       &base))
+		return false;
+	auto is_zero = [](Value *v) {
+		auto *k = dyn_cast<ConstantInt>(v);
+		return k && k->getUniqueInteger().getZExtValue() == 0;
+	};
+	Value *undef_i = UndefValue::get(t_i32());
+
+	if (typed_format)
+	{
+		// A typed view: its format converts, as the descriptor's format does on the hardware. Read by element
+		// number only, which is the same element on both sides.
+		if (cls == DXIL::ResourceType::CBV || facts[first_reg].kind == FactKind::RootBuffer)
+			return refuse_at(ins, "a typed buffer access through a descriptor that is no typed view");
+		if (!idxen || offen || inst_offset != 0 || !is_zero(soff))
+			return refuse_at(ins, "a typed buffer access by byte address (only element numbers are read)");
+		const unsigned n = (op & 3) + 1;
+		Value *index = rv(vaddr);
+		if (!is_store)
+		{
+			Value *v = dx(DXIL::Op::BufferLoad, t_v4(t_f32()), t_v4(t_f32()), { h, index, undef_i });
+			Value *got[4];
+			for (unsigned i = 0; i < n; i++)
+				got[i] = as_i(extract(v, i, t_f32()));
+			for (unsigned i = 0; i < n; i++)
+				wv(vdata + i, got[i]);
+			return true;
+		}
+		Value *vals[4];
+		for (unsigned i = 0; i < 4; i++)
+			vals[i] = i < n ? as_f(rv(vdata + i)) : cf(0.0f);
+		BasicBlock *cont = nullptr;
+		guard_begin(&cont);
+		dx(DXIL::Op::BufferStore, t_void(), t_f32(),
+		   { h, index, undef_i, vals[0], vals[1], vals[2], vals[3], c32((1u << n) - 1) });
+		guard_end(cont);
+		return true;
+	}
+
+	if (idxen)
+		return refuse_at(ins, "a buffer access by element number (the element's size is in the descriptor, which the "
+		                      "door does not read)");
+	Value *byte = add(base, soff);
+	if (inst_offset)
+		byte = add(byte, c32(inst_offset));
+	if (offen)
+		byte = add(byte, rv(vaddr));
+	const bool constants = cls == DXIL::ResourceType::CBV;
+	auto load_words = [&](Value *at, unsigned n, Value **out) {
+		if (constants)
+		{
+			for (unsigned i = 0; i < n; i++)
+				out[i] = cbuffer_word(h, i ? add(at, c32(4 * i)) : at);
+			return;
+		}
+		Value *v = dx(DXIL::Op::BufferLoad, t_v4(t_i32()), t_v4(t_i32()), { h, at, undef_i });
+		for (unsigned i = 0; i < n; i++)
+			out[i] = extract(v, i, t_i32());
+	};
+
+	if (!is_store && !is_atomic)
+	{
+		if (op >= 0x08 && op <= 0x0b)
+		{
+			Value *word = nullptr;
+			load_words(band(byte, c32(~3u)), 1, &word);
+			Value *v = lshr(word, shl(band(byte, c32(3)), c32(3)));
+			if (op == 0x08)
+				v = band(v, c32(0xff));
+			else if (op == 0x09)
+				v = ashr(shl(v, c32(24)), c32(24));
+			else if (op == 0x0a)
+				v = band(v, c32(0xffff));
+			else
+				v = ashr(shl(v, c32(16)), c32(16));
+			wv(vdata, v);
+			return true;
+		}
+		const unsigned n = op == 0x0c ? 1 : op == 0x0d ? 2 : op == 0x0e ? 4 : op == 0x0f ? 3 : 0;
+		if (!n)
+			return refuse_at(ins, "a buffer load this door does not read");
+		Value *got[4];
+		load_words(byte, n, got);
+		for (unsigned i = 0; i < n; i++)
+			wv(vdata + i, got[i]);
+		return true;
+	}
+	if (constants)
+		return refuse_at(ins, "a write through a constant buffer's descriptor");
+	if (is_store)
+	{
+		const unsigned n = op == 0x1c ? 1 : op == 0x1d ? 2 : op == 0x1e ? 4 : op == 0x1f ? 3 : 0;
+		if (!n)
+			return refuse_at(ins, "a buffer store of a byte or of a 16-bit value");
+		Value *vals[4];
+		for (unsigned i = 0; i < 4; i++)
+			vals[i] = i < n ? rv(vdata + i) : undef_i;
+		BasicBlock *cont = nullptr;
+		guard_begin(&cont);
+		dx(DXIL::Op::BufferStore, t_void(), t_i32(),
+		   { h, byte, undef_i, vals[0], vals[1], vals[2], vals[3], c32((1u << n) - 1) });
+		guard_end(cont);
+		return true;
+	}
+
+	DXIL::AtomicBinOp bop = DXIL::AtomicBinOp::Invalid;
+	bool cmpswap = false;
+	switch (op)
+	{
+	case 0x30: bop = DXIL::AtomicBinOp::Exchange; break;
+	case 0x31: cmpswap = true; break;
+	case 0x32: bop = DXIL::AtomicBinOp::IAdd; break;
+	case 0x33: bop = DXIL::AtomicBinOp::Sub; break;
+	case 0x35: bop = DXIL::AtomicBinOp::IMin; break;
+	case 0x36: bop = DXIL::AtomicBinOp::UMin; break;
+	case 0x37: bop = DXIL::AtomicBinOp::IMax; break;
+	case 0x38: bop = DXIL::AtomicBinOp::UMax; break;
+	case 0x39: bop = DXIL::AtomicBinOp::And; break;
+	case 0x3a: bop = DXIL::AtomicBinOp::Or; break;
+	case 0x3b: bop = DXIL::AtomicBinOp::Xor; break;
+	default:
+		return refuse_at(ins, "a buffer atomic this door does not read");
+	}
+	// The compare-swap's data: the value stored first, the value compared after it.
+	Value *data = rv(vdata);
+	Value *cmp = cmpswap ? rv(vdata + 1) : nullptr;
+	BasicBlock *cont = nullptr;
+	guard_begin(&cont);
+	Value *old;
+	if (cmpswap)
+		old = dx(DXIL::Op::AtomicCompareExchange, t_i32(), t_i32(), { h, byte, undef_i, undef_i, cmp, data });
+	else
+		old = dx(DXIL::Op::AtomicBinOp, t_i32(), t_i32(), { h, c32(uint32_t(bop)), byte, undef_i, undef_i, data });
+	if (glc)
+		wv_raw(vdata, old);
+	guard_end(cont);
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------------------- images
+
+bool Door::emit_mimg(const MInst &ins)
+{
+	const MimgFields &m = ins.mimg;
+	const unsigned op = ins.opcode;
+	if (m.a16 || m.d16)
+		return refuse_at(ins, "an image access with 16-bit addresses or data");
+	if (m.tfe || m.lwe)
+		return refuse_at(ins, "an image access that also returns a fault flag");
+	if (m.r128)
+		return refuse_at(ins, "an image access through a 128-bit descriptor");
+
+	static const DXIL::ResourceKind kinds[8] = {
+		DXIL::ResourceKind::Texture1D,      DXIL::ResourceKind::Texture2D,      DXIL::ResourceKind::Texture3D,
+		DXIL::ResourceKind::TextureCube,    DXIL::ResourceKind::Texture1DArray, DXIL::ResourceKind::Texture2DArray,
+		DXIL::ResourceKind::Texture2DMS,    DXIL::ResourceKind::Texture2DMSArray
+	};
+	const unsigned *coords_of = kImageCoords;
+	const unsigned dim = m.dim & 7;
+	const DXIL::ResourceKind kind = kinds[dim];
+	const bool msaa = dim >= 6;
+
+	// The address registers in order: the first in vaddr; with nsa, each further one a byte of the extra words
+	// (Mesa ACO, aco_assembler.cpp: one register number per byte, after the instruction's two words).
+	unsigned next = 0;
+	bool short_of_registers = false;
+	auto address = [&]() -> Value * {
+		const unsigned k = next++;
+		if (m.nsa == 0 || k == 0)
+			return rv(m.vaddr + k);
+		const unsigned i = k - 1;
+		if (i / 4 >= ins.address_word_count)
+		{
+			short_of_registers = true;
+			return c32(0);
+		}
+		return rv((ins.address_words[i / 4] >> (8 * (i % 4))) & 0xff);
+	};
+	// The components the mask names, one register each, in order.
+	auto put_components = [&](Value *v4, Type *elem) {
+		Value *got[4];
+		unsigned k = 0;
+		for (unsigned c = 0; c < 4; c++)
+			if (m.dmask & (1u << c))
+			{
+				Value *x = extract(v4, c, elem);
+				got[k++] = elem == t_f32() ? as_i(x) : x;
+			}
+		for (unsigned i = 0; i < k; i++)
+			wv(m.vdata + i, got[i]);
+	};
+	const unsigned first_reg = m.srsrc * 4;
+	if (first_reg <= kLastSgpr && facts[first_reg].kind == FactKind::RootBuffer)
+		return refuse_at(ins, "an image descriptor built from a root buffer's address");
+	Value *undef_i = UndefValue::get(t_i32());
+	Value *undef_f = UndefValue::get(t_f32());
+	Value *h = nullptr, *base = nullptr;
+	DXIL::ResourceType cls = DXIL::ResourceType::SRV;
+
+	// ---- loads, stores, size queries and atomics: whole-number coordinates. The view's format decides how the
+	// data is converted, as the descriptor's format does on the hardware; the bits pass through unchanged.
+	if (op <= 0x1f)
+	{
+		const bool load = op == 0x00 || op == 0x01;
+		const bool store = op == 0x08;
+		const bool resinfo = op == 0x0e;
+		const bool atomic = op >= 0x0f;
+		if (!load && !store && !resinfo && !atomic)
+			return refuse_at(ins, "an image load or store this door does not read (packed, or a store to a chosen level)");
+		if (!resinfo && dim == 3)
+			return refuse_at(ins, "a load, store or atomic on a cube image");
+		if ((store || atomic) && msaa)
+			return refuse_at(ins, "a write into a multisampled image");
+		if (op == 0x01 && msaa)
+			return refuse_at(ins, "a level of detail on a multisampled image");
+		DXIL::AtomicBinOp bop = DXIL::AtomicBinOp::Invalid;
+		bool cmpswap = false;
+		if (atomic)
+		{
+			switch (op)
+			{
+			case 0x0f: bop = DXIL::AtomicBinOp::Exchange; break;
+			case 0x10: cmpswap = true; break;
+			case 0x11: bop = DXIL::AtomicBinOp::IAdd; break;
+			case 0x12: bop = DXIL::AtomicBinOp::Sub; break;
+			case 0x14: bop = DXIL::AtomicBinOp::IMin; break;
+			case 0x15: bop = DXIL::AtomicBinOp::UMin; break;
+			case 0x16: bop = DXIL::AtomicBinOp::IMax; break;
+			case 0x17: bop = DXIL::AtomicBinOp::UMax; break;
+			case 0x18: bop = DXIL::AtomicBinOp::And; break;
+			case 0x19: bop = DXIL::AtomicBinOp::Or; break;
+			case 0x1a: bop = DXIL::AtomicBinOp::Xor; break;
+			default:
+				return refuse_at(ins, "an image atomic this door does not read");
+			}
+		}
+		if (!descriptor_handle(ins, first_reg, 8, (store || atomic) ? 3 : -1, kind, &h, &cls, &base,
+		                       atomic ? DXIL::ComponentType::U32 : DXIL::ComponentType::F32))
+			return false;
+		if (cls == DXIL::ResourceType::CBV)
+			return refuse_at(ins, "an image access through a constant buffer's descriptor");
+		if (resinfo)
+		{
+			Value *mip = address();
+			if (short_of_registers)
+				return refuse_at(ins, "an image address with more registers than its extra words name");
+			Value *v = dx(DXIL::Op::GetDimensions, t_v4(t_i32()), t_v4(t_i32()),
+			              { h, cls == DXIL::ResourceType::SRV ? mip : undef_i });
+			put_components(v, t_i32());
+			return true;
+		}
+		const unsigned n = coords_of[dim] - (msaa ? 1 : 0);
+		Value *c[3] = { undef_i, undef_i, undef_i };
+		for (unsigned i = 0; i < n; i++)
+			c[i] = address();
+		Value *sample_or_mip = undef_i;
+		if (msaa || op == 0x01)
+			sample_or_mip = address();
+		else if (load && cls == DXIL::ResourceType::SRV)
+			sample_or_mip = c32(0);
+		if (short_of_registers)
+			return refuse_at(ins, "an image address with more registers than its extra words name");
+		if (load)
+		{
+			Value *v = dx(DXIL::Op::TextureLoad, t_v4(t_f32()), t_v4(t_f32()),
+			              { h, sample_or_mip, c[0], c[1], c[2], undef_i, undef_i, undef_i });
+			put_components(v, t_f32());
+			return true;
+		}
+		if (store)
+		{
+			Value *vals[4];
+			unsigned k = 0;
+			for (unsigned i = 0; i < 4; i++)
+				vals[i] = (m.dmask & (1u << i)) ? as_f(rv(m.vdata + k++)) : cf(0.0f);
+			BasicBlock *cont = nullptr;
+			guard_begin(&cont);
+			dx(DXIL::Op::TextureStore, t_void(), t_f32(),
+			   { h, c[0], c[1], c[2], vals[0], vals[1], vals[2], vals[3], c32(0xf) });
+			guard_end(cont);
+			return true;
+		}
+		// The compare-swap's data: the value stored first, the value compared after it.
+		Value *data = rv(m.vdata);
+		Value *cmp = cmpswap ? rv(m.vdata + 1) : nullptr;
+		BasicBlock *cont = nullptr;
+		guard_begin(&cont);
+		Value *old;
+		if (cmpswap)
+			old = dx(DXIL::Op::AtomicCompareExchange, t_i32(), t_i32(), { h, c[0], c[1], c[2], cmp, data });
+		else
+			old = dx(DXIL::Op::AtomicBinOp, t_i32(), t_i32(), { h, c32(uint32_t(bop)), c[0], c[1], c[2], data });
+		if (m.glc)
+			wv_raw(m.vdata, old);
+		guard_end(cont);
+		return true;
+	}
+
+	// ---- samples: the address holds [z-compare][derivatives][coordinates][level or clamp] (the offset and bias
+	// forms are not read here).
+	if (op >= 0x20 && op <= 0x3f)
+	{
+		const unsigned form = op & 7;  // 0 -, 1 _CL, 2 _D, 3 _D_CL, 4 _L, 5 _B, 6 _B_CL, 7 _LZ
+		const bool compare = (op & 8) != 0;
+		if (op & 0x10)
+			return refuse_at(ins, "a sample with an offset register");
+		if (form == 0 || form == 1 || form == 5 || form == 6)
+			return refuse_at(ins, "a sample whose level of detail comes from neighbouring lanes");
+		if (dim == 3)
+			return refuse_at(ins, "a sample from a cube image (the program's coordinates are already on a face)");
+		if (msaa)
+			return refuse_at(ins, "a sample from a multisampled image");
+		if (m.unorm)
+			return refuse_at(ins, "a sample with coordinates in texels");
+		if (!descriptor_handle(ins, first_reg, 8, -1, kind, &h, &cls, &base))
+			return false;
+		if (cls != DXIL::ResourceType::SRV)
+			return refuse_at(ins, "a sample from an image that is no read-only view");
+		Value *s = nullptr;
+		if (!sampler_handle(ins, m.ssamp * 4, &s))
+			return false;
+		Value *dref = compare ? as_f(address()) : nullptr;
+		const unsigned grads = kImageGradients[dim];
+		Value *ddx[3] = { undef_f, undef_f, undef_f }, *ddy[3] = { undef_f, undef_f, undef_f };
+		if (form == 2 || form == 3)
+		{
+			for (unsigned i = 0; i < grads; i++)
+				ddx[i] = as_f(address());
+			for (unsigned i = 0; i < grads; i++)
+				ddy[i] = as_f(address());
+		}
+		Value *c[4] = { undef_f, undef_f, undef_f, undef_f };
+		for (unsigned i = 0; i < coords_of[dim]; i++)
+			c[i] = as_f(address());
+		Value *lod = form == 4 ? as_f(address()) : cf(0.0f);
+		Value *clamp = form == 3 ? as_f(address()) : undef_f;
+		if (short_of_registers)
+			return refuse_at(ins, "an image address with more registers than its extra words name");
+		Vector<Value *> args = { h, s, c[0], c[1], c[2], c[3], undef_i, undef_i, undef_i };
+		DXIL::Op opx;
+		if (form == 4 || form == 7)
+		{
+			opx = compare ? DXIL::Op::SampleCmpLevel : DXIL::Op::SampleLevel;
+			if (compare)
+				args.push_back(dref);
+			args.push_back(lod);
+		}
+		else
+		{
+			opx = compare ? DXIL::Op::SampleCmpGrad : DXIL::Op::SampleGrad;
+			if (compare)
+				args.push_back(dref);
+			for (auto *g : ddx)
+				args.push_back(g);
+			for (auto *g : ddy)
+				args.push_back(g);
+			args.push_back(clamp);
+		}
+		Value *v = dx(opx, t_v4(t_f32()), t_v4(t_f32()), std::move(args));
+		if (compare)
+		{
+			// The comparison gives one value; it goes into each register the mask names.
+			Value *r = as_i(extract(v, 0, t_f32()));
+			unsigned k = 0;
+			for (unsigned i = 0; i < 4; i++)
+				if (m.dmask & (1u << i))
+					wv(m.vdata + k++, r);
+		}
+		else
+			put_components(v, t_f32());
+		return true;
+	}
+
+	// ---- gathers: one component of the four texels around the place, from the top level.
+	if (op >= 0x40 && op <= 0x5f)
+	{
+		const unsigned form = op & 7;
+		const bool compare = (op & 8) != 0;
+		if (op & 0x10)
+			return refuse_at(ins, "a gather with an offset register");
+		if (form != 7)
+			return refuse_at(ins, "a gather from a level other than the top one");
+		if (dim != 1 && dim != 5)
+			return refuse_at(ins, "a gather from an image that is not two-dimensional");
+		if (m.unorm)
+			return refuse_at(ins, "a gather with coordinates in texels");
+		unsigned channel = 0;
+		switch (m.dmask)
+		{
+		case 1: channel = 0; break;
+		case 2: channel = 1; break;
+		case 4: channel = 2; break;
+		case 8: channel = 3; break;
+		default:
+			return refuse_at(ins, "a gather whose mask names more than one component");
+		}
+		if (!descriptor_handle(ins, first_reg, 8, -1, kind, &h, &cls, &base))
+			return false;
+		if (cls != DXIL::ResourceType::SRV)
+			return refuse_at(ins, "a gather from an image that is no read-only view");
+		Value *s = nullptr;
+		if (!sampler_handle(ins, m.ssamp * 4, &s))
+			return false;
+		Value *dref = compare ? as_f(address()) : nullptr;
+		Value *c[4] = { undef_f, undef_f, undef_f, undef_f };
+		for (unsigned i = 0; i < coords_of[dim]; i++)
+			c[i] = as_f(address());
+		if (short_of_registers)
+			return refuse_at(ins, "an image address with more registers than its extra words name");
+		Vector<Value *> args = { h, s, c[0], c[1], c[2], c[3], undef_i, undef_i, c32(channel) };
+		if (compare)
+			args.push_back(dref);
+		Value *v = dx(compare ? DXIL::Op::TextureGatherCmp : DXIL::Op::TextureGather, t_v4(t_f32()), t_v4(t_f32()),
+		              std::move(args));
+		Value *got[4];
+		for (unsigned i = 0; i < 4; i++)
+			got[i] = as_i(extract(v, i, t_f32()));
+		for (unsigned i = 0; i < 4; i++)
+			wv(m.vdata + i, got[i]);
+		return true;
+	}
+
+	switch (op)
+	{
+	case 0x60: return refuse_at(ins, "a level-of-detail query");
+	case 0x80: return refuse_at(ins, "a load of one sample of each fragment (msaa_load)");
+	case 0xe6:
+	case 0xe7: return refuse_at(ins, "a ray intersection test");
+	default: return refuse_at(ins, "an image instruction this door does not read");
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------- the shader
+
+// What the PC needs to know about the shader besides its code: the entry point with its thread-group size and
+// wave size, the shader model, and the resource ranges the handles name.
+bool Door::emit_metadata()
+{
+	auto meta_u = [&](uint32_t v) -> MDOperand * { return ctx.construct<ConstantAsMetadata>(&mod, c32(v)); };
+	auto meta_null = [&]() -> MDOperand * { return ctx.construct<MDOperand>(&mod, MetadataKind::None); };
+	auto meta_s = [&](const char *s) -> MDOperand * { return ctx.construct<MDString>(&mod, String(s)); };
+	auto node = [&](Vector<MDOperand *> ops) -> MDNode * {
+		auto *n = ctx.construct<MDNode>(&mod, std::move(ops));
+		n->set_tween_id(++md_tween);
+		mod.add_unnamed_metadata(n);
+		return n;
+	};
+	auto named = [&](const char *name, MDNode *n) {
+		auto *nm = ctx.construct<NamedMDNode>(&mod, String(name), Vector<MDNode *>{ n });
+		mod.add_named_metadata(String(name), nm);
+	};
+	auto list = [&](Vector<MDOperand *> &nodes) -> MDOperand * { return nodes.empty() ? meta_null() : node(nodes); };
+
+	Vector<MDOperand *> props;
+	props.push_back(meta_u(uint32_t(DXIL::ShaderPropertyTag::ShaderFlags)));
+	props.push_back(ctx.construct<ConstantAsMetadata>(&mod, c64(0)));
+	props.push_back(meta_u(uint32_t(DXIL::ShaderPropertyTag::NumThreads)));
+	props.push_back(node({ meta_u(threads[0]), meta_u(threads[1]), meta_u(threads[2]) }));
+	if (wave)
+	{
+		// The wave size the program was made for: its lane masks and lane functions count on it.
+		props.push_back(meta_u(uint32_t(DXIL::ShaderPropertyTag::WaveSize)));
+		props.push_back(node({ meta_u(wave) }));
+	}
+	named("dx.entryPoints", node({ ctx.construct<ConstantAsMetadata>(&mod, func), meta_s("main"),
+	                               node({ meta_null(), meta_null(), meta_null() }), meta_null(), node(props) }));
+	named("llvm.ident", node({ meta_s("xbox door") }));
+	named("dx.shaderModel", node({ meta_s("cs"), meta_u(6), meta_u(0) }));
+	named("dx.resources", node({ list(srv_nodes), list(uav_nodes), list(cbv_nodes), list(sampler_nodes) }));
+	return true;
+}
+
+bool Door::translate()
+{
+	if (!in.has_stage || in.stage != 5)
+		return refuse("not a calculating shader");
+	if (!in.has_threads || !in.threads[0] || !in.threads[1] || !in.threads[2])
+		return refuse("the shader does not declare the size of its thread group");
+	threads[0] = in.threads[0];
+	threads[1] = in.threads[1];
+	threads[2] = in.threads[2];
+	if (!build_blocks() || !decide_wave())
+		return false;
+
+	// What the program does as a whole: whether it writes its lane mask, whether it uses the group's memory, and
+	// which vector registers it touches (the next one too: the second half of a 64-bit value).
+	unsigned top_vgpr = 0;
+	auto touch = [&](unsigned r, unsigned n) {
+		if (r + n > top_vgpr)
+			top_vgpr = r + n;
+	};
+	for (auto &ins : code())
+	{
+		std::array<bool, 128> rsr{}, wsr{};
+		std::array<bool, 256> rvr{}, wvr{};
+		register_use(ins, rsr, wsr, rvr, wvr);
+		if (wsr[kExecLo] || wsr[kExecHi])
+			exec_dynamic = true;
+		for (unsigned r = 0; r < 256; r++)
+			if (rvr[r] || wvr[r])
+				touch(r, 2);
+		if (ins.format == WalkFormat::kMimg)
+		{
+			touch(ins.mimg.vdata, 5);
+			touch(ins.mimg.vaddr, 4);
+			for (unsigned i = 0; i < 4u * ins.address_word_count; i++)
+				touch((ins.address_words[i / 4] >> (8 * (i % 4))) & 0xff, 1);
+		}
+		if (ins.format == WalkFormat::kDs && ins.opcode != 0x14 && ins.opcode != 0x35 && ins.opcode != 0xb2 &&
+		    ins.opcode != 0xb3)
+			uses_lds = true;
+	}
+	max_vgpr = top_vgpr ? std::min(top_vgpr, 256u) - 1 : 0;
+
+	if (!find_inputs() || !read_hardware_words())
+		return false;
+	if (uses_lds)
+	{
+		if (!lds_bytes)
+			return refuse("the program uses the memory its group shares, and its hardware words give that memory no "
+			              "size");
+		const uint32_t bytes = std::min<uint32_t>(lds_bytes, 65536);
+		lds_words = bytes / 4;
+		lds_spare = bytes + 4 <= 65536;
+	}
+	if (!run_facts())
+		return false;
+
+	// The function: the entry block with the registers, then the program's own blocks that can be reached.
+	auto *ft = ctx.construct<FunctionType>(ctx, t_void(), Vector<Type *>{});
+	func = ctx.construct<Function>(ft, ++tween, mod);
+	mod.add_value_name(tween, "main");
+	entry = ctx.construct<BasicBlock>(ctx);
+	all_bbs.push_back(entry);
+	for (auto &b : blocks)
+		if (b.facts_known)
+		{
+			b.bb = ctx.construct<BasicBlock>(ctx);
+			all_bbs.push_back(b.bb);
+		}
+	if (!blocks[0].bb)
+		return refuse("the program's first block cannot be reached");
+
+	if (!emit_prologue())
+		return false;
+	cur->add_successor(blocks[0].bb);
+	emit(ctx.construct<BranchInst>(blocks[0].bb));
+	for (auto &b : blocks)
+		if (b.bb && !emit_block(b))
+			return false;
+	if (!emit_metadata())
+		return false;
+	func->set_basic_blocks(std::move(all_bbs));
+	mod.add_function_implementation(func);
+	return true;
+}
+
+}  // namespace
+
+// The door's way in: a container whose DXIL part carries the GPU's own machine code. Returns the module dxil-spirv
+// converts, or null with the reason in the log (the caller then keeps the shader where it was).
+Module *parseXboxMachineCode(LLVMContext &context, const void *data, size_t size)
+{
+	const auto *bytes = static_cast<const uint8_t *>(data);
+	// Named by a fingerprint of its bytes, never by anything in it.
+	uint64_t print = 1469598103934665603ull;
+	for (size_t i = 0; i < size; i++)
+		print = (print ^ bytes[i]) * 1099511628211ull;
+	char label[64];
+	snprintf(label, sizeof(label), "%016llx, %llu bytes", static_cast<unsigned long long>(print),
+	         static_cast<unsigned long long>(size));
+
+	DoorInput in = read_door_input(bytes, size);
+	if (!in.ok)
+	{
+		note_door_result(false, "the container could not be read: " + in.reason, label);
+		return nullptr;
+	}
+	auto *module = context.construct<Module>(context);
+	Door door(context, *module, in);
+	if (!door.translate())
+	{
+		note_door_result(false, door.reason(), std::string(label) + door.where());
+		return nullptr;
+	}
+	note_door_result(true, std::string(), std::string(label) + ": " + door.summary());
+	return module;
+}
+
+}  // namespace LLVMBC

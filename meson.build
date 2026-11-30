@@ -113,9 +113,22 @@ dxbc_spv_module = static_library('dxbc_spv_module', files('bc/module_dxbc_ir.cpp
   dependencies        : [ dxbc_spirv_dep ],
   override_options    : [ 'cpp_std=c++17' ])
 
+# The door: a container that carries the GPU's own machine code is read into the same in-memory module
+# (xbox/: the reader of the program's containers; bc/module_xbox_ir.cpp: the translation).
+xbox_door = static_library('xbox_door', files(
+    'xbox/inflate.cpp',
+    'xbox/shader_container.cpp',
+    'xbox/shader_program.cpp',
+    'xbox/shader_walk.cpp',
+    'xbox/shader_isa.cpp',
+    'xbox/door_input.cpp',
+    'bc/module_xbox_ir.cpp'),
+  include_directories : [ dxil_spirv_include_dirs ],
+  override_options    : [ 'cpp_std=c++17' ])
+
 dxil_spirv_lib = static_library('dxil-spirv', dxil_spirv_src,
   include_directories : [ dxil_spirv_include_dirs ],
-  link_with           : [ dxbc_spv_module ],
+  link_with           : [ dxbc_spv_module, xbox_door ],
   override_options    : [
     'cpp_std='       + dxil_spirv_cpp_std,
     'warning_level=' + dxil_spirv_warning_level

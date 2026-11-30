@@ -455,8 +455,14 @@ dxil_spv_result dxil_spv_parse_dxil_blob(const void *data, size_t size, dxil_spv
 
 	bool success;
 
+	// The bytes "NOBC" where the bitcode would be: the container carries the GPU's own machine code, which the
+	// door reads (bc/module_xbox_ir.cpp).
+	const bool machine_code = parsed->dxil_blob.size() == 4 && memcmp(parsed->dxil_blob.data(), "NOBC", 4) == 0;
+
 	if (parser.is_dxbc_binary())
 		success = parsed->bc.parseDXBCBinary(data, size);
+	else if (machine_code)
+		success = parsed->bc.parseXbox(data, size);
 	else
 		success = parsed->bc.parse(parsed->dxil_blob.data(), parsed->dxil_blob.size());
 
