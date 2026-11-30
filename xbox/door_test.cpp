@@ -1,0 +1,384 @@
+/* Copyright (c) 2026 ExCorvus
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to
+ * the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+// A check of the door on shaders made by hand. Each container below has the shape of the containers the Windows
+// console's shader compiler writes (a 'DXBC' container with a 'PSV0' part and a 'DXIL' part whose bitcode is the
+// four bytes "NOBC", a directory, and a packed module holding the program and its two tables), and holds a small
+// calculating program in the GPU's machine code, written word by word below. Each goes through dxil-spirv's C
+// interface; the SPIR-V written for it is saved for spirv-val. No game data: every byte is made here.
+//
+// Build (x64 Visual Studio prompt, after vkd3d-xbox is built; paths from E:\vkd3d-fork):
+//   cl /nologo /std:c++17 /EHsc /MT /I subprojects\dxil-spirv subprojects\dxil-spirv\xbox\door_test.cpp
+//      build\subprojects\dxil-spirv\libdxil-spirv.a build\subprojects\dxil-spirv\libxbox_door.a
+//      build\subprojects\dxil-spirv\libdxbc_spv_module.a
+//      build\subprojects\dxil-spirv\subprojects\dxbc-spirv\libdxbc_spv.a
+// Run: door_test <folder for the .spv files>; then spirv-val each file.
+
+#include "dxil_spirv_c.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace
+{
+using Bytes = std::vector<uint8_t>;
+
+void put32(Bytes &b, uint32_t v)
+{
+	for (int i = 0; i < 4; i++)
+		b.push_back(uint8_t(v >> (8 * i)));
+}
+
+void set32(Bytes &b, size_t at, uint32_t v)
+{
+	for (int i = 0; i < 4; i++)
+		b[at + i] = uint8_t(v >> (8 * i));
+}
+
+void put_tag(Bytes &b, const char *tag)
+{
+	b.insert(b.end(), tag, tag + 4);
+}
+
+// A zlib stream of stored (uncompressed) blocks around `data`.
+Bytes zlib_stored(const Bytes &data)
+{
+	Bytes z = { 0x78, 0x01 };
+	size_t at = 0;
+	do
+	{
+		const size_t n = std::min<size_t>(data.size() - at, 65535);
+		z.push_back(at + n == data.size() ? 1 : 0);
+		z.push_back(uint8_t(n));
+		z.push_back(uint8_t(n >> 8));
+		z.push_back(uint8_t(~n));
+		z.push_back(uint8_t(~n >> 8));
+		z.insert(z.end(), data.begin() + at, data.begin() + at + n);
+		at += n;
+	} while (at < data.size());
+	uint32_t a = 1, b = 0;
+	for (uint8_t c : data)
+	{
+		a = (a + c) % 65521;
+		b = (b + a) % 65521;
+	}
+	const uint32_t adler = (b << 16) | a;
+	for (int shift = 24; shift >= 0; shift -= 8)
+		z.push_back(uint8_t(adler >> shift));
+	return z;
+}
+
+struct TableEntry
+{
+	uint32_t a, b, c, d, e;
+};
+
+// The module: header (its number at +0x40), record at +0xC0, code at +0x140 with filler to a multiple of 64
+// bytes, the first table, the second table, the name record.
+Bytes module_of(const std::vector<uint32_t> &code, const std::vector<TableEntry> &first,
+                const std::vector<TableEntry> &second)
+{
+	constexpr size_t kRecordAt = 0xC0, kCodeAt = 0x140;
+	Bytes m;
+	put_tag(m, "FSSM");
+	put32(m, 0x101);
+	put32(m, 0);
+	put32(m, 0);
+	put32(m, 6);
+	put32(m, 0);
+	while (m.size() < 0x78)
+		put32(m, 0xDEADBEEFu);
+	set32(m, 0x40, uint32_t(kRecordAt - 0x10));
+	set32(m, 0x44, 0);
+	while (m.size() < kCodeAt)
+		put32(m, 0);
+	for (uint32_t w : code)
+		put32(m, w);
+	while ((m.size() - kCodeAt) % 64)
+		put32(m, 0xBF9F0000u);
+	const size_t code_bytes = m.size() - kCodeAt;
+	const size_t first_at = m.size();
+	for (const TableEntry &e : first)
+	{
+		put32(m, e.a);
+		put32(m, e.b);
+		put32(m, e.c);
+		put32(m, e.d);
+		put32(m, e.e);
+	}
+	const size_t second_at = m.size();
+	for (const TableEntry &e : second)
+	{
+		put32(m, e.a);
+		put32(m, e.b);
+		put32(m, e.c);
+		put32(m, e.d);
+		put32(m, e.e);
+	}
+	const size_t name_at = m.size();
+	static const char kName[] = "CS_Door_Test";
+	const uint32_t length = uint32_t(sizeof(kName) - 1);
+	put32(m, 0);
+	put32(m, 0);
+	put32(m, 0xFFFFFFFFu);
+	put32(m, 0);
+	put32(m, length << 16);
+	m.insert(m.end(), kName, kName + length);
+	set32(m, 8, uint32_t(m.size() - 16));
+	set32(m, kRecordAt, uint32_t(kCodeAt - 0x10));
+	set32(m, kRecordAt + 8, uint32_t(code_bytes));
+	set32(m, kRecordAt + 0x28, uint32_t(first_at - 0x10));
+	set32(m, kRecordAt + 0x30, second.empty() ? 0xDEADBEEFu : uint32_t(second_at - 0x10));
+	set32(m, kRecordAt + 0x38, uint32_t(first.size()));
+	set32(m, kRecordAt + 0x3C, uint32_t(second.size()));
+	set32(m, kRecordAt + 0x60, uint32_t(name_at - 0x10));
+	set32(m, kRecordAt + 0x68, 1);
+	set32(m, kRecordAt + 0x6C, 20 + length);
+	return m;
+}
+
+struct Shader
+{
+	const char *name;
+	std::vector<uint32_t> code;
+	std::vector<TableEntry> first, second;
+	uint32_t threads[3];
+	uint32_t lanes;                // the wave lane count 'PSV0' declares (minimum and maximum)
+	uint32_t rsrc2;                // the second word of the directory entry of kind 0x7
+	bool expect_made;
+};
+
+Bytes container_of(const Shader &s)
+{
+	// 'PSV0': the size of the runtime information, then the information (stage at +24, lanes at +16/+20,
+	// thread-group size at +36).
+	Bytes psv;
+	put32(psv, 52);
+	for (int i = 0; i < 13; i++)
+		put32(psv, 0);
+	set32(psv, 4 + 16, s.lanes);
+	set32(psv, 4 + 20, s.lanes);
+	psv[4 + 24] = 5;
+	set32(psv, 4 + 36, s.threads[0]);
+	set32(psv, 4 + 40, s.threads[1]);
+	set32(psv, 4 + 44, s.threads[2]);
+	put32(psv, 0);  // no resource records
+
+	// 'DXIL': program header, directory, the entries' bytes, then "NOBC" where the bitcode offset points.
+	const Bytes module = module_of(s.code, s.first, s.second);
+	const Bytes stream = zlib_stored(module);
+	Bytes block;
+	put_tag(block, "XBCH");
+	put32(block, 3);
+	put32(block, uint32_t(stream.size()));
+	put32(block, 0);
+	put32(block, uint32_t(module.size()));
+	put32(block, 0);
+	block.insert(block.end(), stream.begin(), stream.end());
+	Bytes words7;
+	for (uint32_t w : { 0u, s.rsrc2, 0u, s.threads[0], s.threads[1], s.threads[2], 0u })
+		put32(words7, w);
+	const Bytes words12(16, 0);
+
+	Bytes part;
+	put32(part, 0x00050060);
+	put32(part, 0);
+	put_tag(part, "DXIL");
+	put32(part, 0x100);
+	put32(part, 0);  // bitcode offset, set below
+	put32(part, 4);
+	put_tag(part, "XDAT");
+	put32(part, 3);
+	put32(part, 3 * 12);
+	uint32_t at = uint32_t(part.size() + 3 * 12);
+	const Bytes *entries[3] = { &words12, &block, &words7 };
+	const uint32_t kinds[3] = { 0x12, 0x0D, 0x07 };
+	for (int i = 0; i < 3; i++)
+	{
+		put32(part, kinds[i]);
+		put32(part, at);
+		put32(part, uint32_t(entries[i]->size()));
+		at += uint32_t(entries[i]->size());
+	}
+	for (const Bytes *e : entries)
+		part.insert(part.end(), e->begin(), e->end());
+	while (part.size() % 4)
+		part.push_back(0);
+	set32(part, 16, uint32_t(part.size() - 8));
+	put_tag(part, "NOBC");
+	set32(part, 4, uint32_t(part.size() / 4));
+
+	Bytes c;
+	put_tag(c, "DXBC");
+	for (int i = 0; i < 16; i++)
+		c.push_back(0);
+	put32(c, 1);
+	put32(c, 0);
+	put32(c, 2);
+	const size_t table = c.size();
+	put32(c, 0);
+	put32(c, 0);
+	set32(c, table, uint32_t(c.size()));
+	put_tag(c, "PSV0");
+	put32(c, uint32_t(psv.size()));
+	c.insert(c.end(), psv.begin(), psv.end());
+	set32(c, table + 4, uint32_t(c.size()));
+	put_tag(c, "DXIL");
+	put32(c, uint32_t(part.size()));
+	c.insert(c.end(), part.begin(), part.end());
+	set32(c, 0x18, uint32_t(c.size()));
+	return c;
+}
+
+void log_line(void *, dxil_spv_log_level, const char *msg)
+{
+	std::printf("    dxil-spirv: %s", msg);
+}
+
+// Returns true when the shader came out as the test expects.
+bool run(const Shader &s, const std::string &folder)
+{
+	const Bytes c = container_of(s);
+	std::printf("%s (%u bytes):\n", s.name, unsigned(c.size()));
+	dxil_spv_begin_thread_allocator_context();
+	dxil_spv_set_thread_log_callback(log_line, nullptr);
+	dxil_spv_parsed_blob blob = nullptr;
+	dxil_spv_converter converter = nullptr;
+	bool made = false;
+	if (dxil_spv_parse_dxil_blob(c.data(), c.size(), &blob) == DXIL_SPV_SUCCESS &&
+	    dxil_spv_create_converter(blob, &converter) == DXIL_SPV_SUCCESS &&
+	    dxil_spv_converter_run(converter) == DXIL_SPV_SUCCESS)
+	{
+		dxil_spv_compiled_spirv spirv = {};
+		if (dxil_spv_converter_get_compiled_spirv(converter, &spirv) == DXIL_SPV_SUCCESS && spirv.size)
+		{
+			const std::string path = folder + "\\" + s.name + ".spv";
+			if (FILE *f = std::fopen(path.c_str(), "wb"))
+			{
+				std::fwrite(spirv.data, 1, spirv.size, f);
+				std::fclose(f);
+				made = true;
+				std::printf("    made: %u bytes of SPIR-V -> %s\n", unsigned(spirv.size), path.c_str());
+			}
+		}
+	}
+	if (converter)
+		dxil_spv_converter_free(converter);
+	if (blob)
+		dxil_spv_parsed_blob_free(blob);
+	dxil_spv_end_thread_allocator_context();
+	if (!made)
+		std::printf("    not made\n");
+	const bool ok = made == s.expect_made;
+	std::printf("    %s\n", ok ? "as expected" : "NOT as expected");
+	return ok;
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+	const std::string folder = argc > 1 ? argv[1] : ".";
+
+	// A descriptor table in s2 (root parameter 0), holding at its place 0 a writable raw buffer.
+	const std::vector<TableEntry> table_s2 = { { 3, 0, 1, 0, 2 } };
+	const std::vector<TableEntry> buffer_uav = { { 0x0303, 0, 0, 0, 0x0204 } };
+
+	// Wave64, 64 x 1 x 1 threads; user registers s0..s3, the group number in s4; 512 bytes of group memory.
+	Shader lanes_and_memory = {
+		"door_wave64_lds_buffer",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF4080201u, 0xFA000000u,  // s_load_dwordx4 s[8:11], s[2:3], 0x0
+			0x8F058604u,               // s_lshl_b32 s5, s4, 6
+			0x4A020005u,               // v_add_nc_u32 v1, s5, v0
+			0x34020282u,               // v_lshlrev_b32 v1, 2, v1
+			0x34060082u,               // v_lshlrev_b32 v3, 2, v0
+			0xD8340000u, 0x00000103u,  // ds_write_b32 v3, v1
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xBF8A0000u,               // s_barrier
+			0xD8D80004u, 0x04000003u,  // ds_read_b32 v4, v3 offset:4
+			0xD8D480B1u, 0x05000100u,  // ds_swizzle_b32 v5, v1 offset:swizzle(QUAD_PERM,1,0,3,2)
+			0x4A080B04u,               // v_add_nc_u32 v4, v4, v5
+			0x7D8800BFu,               // v_cmp_gt_u32 vcc, 63, v0
+			0xBE8C246Au,               // s_and_saveexec_b64 s[12:13], vcc
+			0xBF880003u,               // s_cbranch_execz 3 (to s_or_b64)
+			0x7E040D04u,               // v_cvt_f32_u32 v2, v4
+			0xE0701000u, 0x80020201u,  // buffer_store_dword v2, v1, s[8:11], 0 offen
+			0x88FE0C7Eu,               // s_or_b64 exec, exec, s[12:13]
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2,
+		buffer_uav,
+		{ 64, 1, 1 },
+		64,
+		0x8088u,  // USER_SGPR 4, TGID_X_EN, LDS_SIZE 1 (512 bytes)
+		true,
+	};
+
+	// Wave32, 8 x 8 x 1 threads; a read-only texture at place 0 and a writable texture at place 1 of the table in
+	// s2; thread numbers in v0 and v1.
+	Shader images = {
+		"door_wave32_images",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF40C0201u, 0xFA000000u,  // s_load_dwordx8 s[8:15], s[2:3], 0x0
+			0xF40C0401u, 0xFA000020u,  // s_load_dwordx8 s[16:23], s[2:3], 0x20
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xF0001F08u, 0x00020400u,  // image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:2D unorm
+			0xF0201F08u, 0x00040400u,  // image_store v[4:7], v[0:1], s[16:23] dmask:0xf dim:2D unorm
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2,
+		{ { 0x0300, 0, 0, 0, 0x0208 }, { 0x0303, 8, 1, 0, 0x0208 } },
+		{ 8, 8, 1 },
+		32,
+		0x0808u,  // USER_SGPR 4, TIDIG_COMP_CNT 1 (v0 and v1)
+		true,
+	};
+
+	// A message to the hardware, which the door does not read: the shader is refused, with the reason in the log.
+	Shader refused = {
+		"door_refused_sendmsg",
+		{
+			0xBF900001u,  // s_sendmsg 1
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2,
+		buffer_uav,
+		{ 64, 1, 1 },
+		64,
+		0x0008u,
+		false,
+	};
+
+	int failures = 0;
+	for (const Shader *s : { &lanes_and_memory, &images, &refused })
+		failures += run(*s, folder) ? 0 : 1;
+	std::printf("%s\n", failures ? "door test: FAILED" : "door test: all as expected");
+	return failures ? 1 : 0;
+}
