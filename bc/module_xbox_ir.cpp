@@ -135,6 +135,35 @@ void note_door_result(bool made, const std::string &reason, const std::string &n
 
 // The readings of the first 64 shaders go to a file on this PC, in the weave's own folder: never into the project,
 // for they hold words of the program's own shaders. They are there to find where a shader states its settings.
+// What every shader's code does, counted, goes to a file of its own beside the readings (on this PC only).
+void note_analysis(const std::string &label, const char *category, const std::string &outcome, const std::string &text)
+{
+	std::lock_guard<std::mutex> hold(g_door_lock);
+	static bool tried = false;
+	static std::string path;
+	if (!tried)
+	{
+		tried = true;
+		const char *base = getenv("LOCALAPPDATA");
+		if (!base || !*base)
+			return;
+		const std::string folder = std::string(base) + "\\whiwhi\\door";
+		std::error_code error;
+		std::filesystem::create_directories(folder, error);
+		char name[64];
+		snprintf(name, sizeof(name), "\\analysis-%lu.txt", static_cast<unsigned long>(_getpid()));
+		path = folder + name;
+		LOGE("xbox door: what the code of every shader does, counted, goes to %s (on this PC only)\n", path.c_str());
+	}
+	if (path.empty())
+		return;
+	FILE *f = fopen(path.c_str(), "ab");
+	if (!f)
+		return;
+	fprintf(f, "shader %s [%s]: %s\n%s\n", label.c_str(), category, outcome.c_str(), text.c_str());
+	fclose(f);
+}
+
 // Up to sixteen shaders of each kind of lane work the code shows (Door::lane_category).
 std::atomic<int> g_readings_left[5] = { { 16 }, { 16 }, { 16 }, { 16 }, { 16 } };
 const char *const kLaneCategories[5] = { "no lane work", "32-lane forms only", "64-lane forms only",
@@ -266,6 +295,8 @@ public:
 	// note_reading), and which of the kinds of lane work its code shows (kLaneCategories).
 	std::string reading() const;
 	int lane_category() const;
+	// What the shader's code does, counted (see Door::analysis).
+	std::string analysis() const;
 	std::string where() const
 	{
 		if (!why_has_pc)
@@ -4815,6 +4846,286 @@ std::string Door::reading() const
 	return s;
 }
 
+// ---------------------------------------------------------------------------------------------------- analysis
+
+// What the shader's code does, counted, for every shader of the program's (ExCorvus, 2026-12-01: "analyze the code of
+// these shaders what they really do, instead of thinking about them as shaders"): what it reads and writes, what kind
+// of work it does, its loops, and how it uses the four registers s0..s3 where its table does not name them. Counts and
+// roles only, never the code itself.
+std::string Door::analysis() const
+{
+	unsigned n_instr = 0, branches = 0, loops = 0, ends = 0, barriers = 0, scalar = 0, getpc = 0, setpc = 0, messages = 0;
+	unsigned s_load = 0, s_buffer_load = 0, s_other = 0;
+	unsigned buf_load = 0, buf_store = 0, buf_atomic = 0;
+	unsigned img_load = 0, img_store = 0, img_atomic = 0, img_size = 0, sample = 0, sample_level = 0, sample_grad = 0,
+	         sample_implicit = 0, sample_compare = 0, gather = 0, ray = 0, img_other = 0;
+	unsigned lds_read = 0, lds_write = 0, lds_atomic = 0, lane_exchange = 0;
+	unsigned glob_load = 0, glob_store = 0, glob_atomic = 0, scratch_access = 0;
+	unsigned f32 = 0, transcendental = 0, conversion = 0, f16 = 0, packed = 0, integer = 0, compares = 0, moves = 0,
+	         lane = 0, dpp = 0, other_valu = 0, exports = 0;
+	std::string four;
+	unsigned four_noted = 0;
+
+	for (auto &ins : code())
+	{
+		n_instr++;
+		const unsigned op = ins.opcode;
+		// How the four registers s0..s3 are used: as what, by which instruction.
+		{
+			std::array<bool, 128> rsr{}, wsr{};
+			std::array<bool, 256> rvr{}, wvr{};
+			register_use(ins, rsr, wsr, rvr, wvr);
+			bool reads_four = false;
+			for (unsigned r = 0; r < 4; r++)
+				reads_four = reads_four || (rsr[r] && !named_by_table(r));
+			if (reads_four && four_noted < 8)
+			{
+				const char *role = "a value";
+				if (ins.format == WalkFormat::kSmem && ins.smem.sbase * 2 <= 3)
+					role = op >= 8 && op <= 12 ? "the descriptor of a scalar buffer load" : "the address of a scalar load";
+				else if (ins.format == WalkFormat::kMubuf && ins.mubuf.srsrc == 0)
+					role = "the descriptor of a buffer access";
+				else if (ins.format == WalkFormat::kMtbuf && ins.mtbuf.srsrc == 0)
+					role = "the descriptor of a typed buffer access";
+				else if (ins.format == WalkFormat::kMimg && ins.mimg.srsrc == 0)
+					role = "the descriptor of an image access";
+				else if (ins.format == WalkFormat::kMimg && ins.mimg.ssamp == 0)
+					role = "the sampler of an image access";
+				else if (ins.format == WalkFormat::kFlat && ins.flat.saddr <= 3)
+					role = "the address of a global memory access";
+				char one[160];
+				snprintf(one, sizeof(one), "%s%s %u at 0x%x as %s", four.empty() ? "" : "; ", isa_format_name(ins.format),
+				         op, unsigned(ins.pc), role);
+				four += one;
+				four_noted++;
+			}
+		}
+		switch (ins.format)
+		{
+		case WalkFormat::kSopp:
+			if (is_branch(ins))
+			{
+				branches++;
+				if (sext16(ins.immediate) < 0)
+					loops++;
+			}
+			else if (is_end(ins))
+				ends++;
+			else if (op == 10)
+				barriers++;
+			else if (op == 16 || op == 17)
+				messages++;
+			else
+				scalar++;
+			break;
+		case WalkFormat::kSop1:
+			if (op == 31)
+				getpc++;
+			else if (op == 32 || op == 33)
+				setpc++;
+			scalar++;
+			break;
+		case WalkFormat::kSop2:
+		case WalkFormat::kSopc:
+		case WalkFormat::kSopk:
+			scalar++;
+			break;
+		case WalkFormat::kSmem:
+			if (op <= 4)
+				s_load++;
+			else if (op >= 8 && op <= 12)
+				s_buffer_load++;
+			else
+				s_other++;
+			break;
+		case WalkFormat::kMubuf:
+		case WalkFormat::kMtbuf:
+		{
+			unsigned words = 0;
+			const int dir = buffer_data_use(ins.format == WalkFormat::kMtbuf, op, &words);
+			if (ins.format == WalkFormat::kMubuf && (op == 0x71 || op == 0x72))
+				break;
+			if (dir < 0)
+				buf_load++;
+			else if (dir > 0)
+				buf_store++;
+			else
+				buf_atomic++;
+			break;
+		}
+		case WalkFormat::kMimg:
+			if (op == 0x00 || op == 0x01 || (op >= 0x02 && op <= 0x05))
+				img_load++;
+			else if (op >= 0x08 && op <= 0x0b)
+				img_store++;
+			else if (op == 0x0e)
+				img_size++;
+			else if (op >= 0x0f && op <= 0x1f)
+				img_atomic++;
+			else if ((op >= 0x20 && op <= 0x3f) || (op >= 0x68 && op <= 0x6f) || (op >= 0xa0 && op <= 0xbb) ||
+			         (op >= 0xe8 && op <= 0xef))
+			{
+				sample++;
+				const unsigned form = op & 7;
+				if (op & 8)
+					sample_compare++;
+				if (op <= 0x3f && (form == 4 || form == 7))
+					sample_level++;
+				else if (op <= 0x3f && (form == 2 || form == 3))
+					sample_grad++;
+				else if (op <= 0x3f)
+					sample_implicit++;
+				else
+					sample_grad++;
+			}
+			else if (op >= 0x40 && op <= 0x61)
+				gather++;
+			else if (op == 0xe6 || op == 0xe7)
+				ray++;
+			else
+				img_other++;
+			break;
+		case WalkFormat::kDs:
+		{
+			unsigned d0 = 0, d1 = 0, out = 0;
+			ds_data_use(op, &d0, &d1, &out);
+			if (op == 0x35 || op == 0xb2 || op == 0xb3)
+				lane_exchange++;
+			else if ((op <= 0x13 || op == 0x15 || (op >= 0x20 && op <= 0x34)) && op != 0x0d && op != 0x0e && op != 0x0f &&
+			         op != 0x14)
+				lds_atomic++;
+			else if (out)
+				lds_read++;
+			else if (d0)
+				lds_write++;
+			break;
+		}
+		case WalkFormat::kFlat:
+			if (ins.flat.seg == 1)
+				scratch_access++;
+			else if (op >= 0x08 && op <= 0x0f)
+				glob_load++;
+			else if (op >= 0x18 && op <= 0x1f)
+				glob_store++;
+			else if (op >= 0x30)
+				glob_atomic++;
+			else
+				glob_load++;
+			break;
+		case WalkFormat::kExp:
+			exports++;
+			break;
+		case WalkFormat::kVop3p:
+			packed++;
+			break;
+		case WalkFormat::kVop1:
+		case WalkFormat::kVop2:
+		case WalkFormat::kVopc:
+		case WalkFormat::kVop3:
+		{
+			const unsigned op3 = ins.format == WalkFormat::kVop1 ? 0x180 + op : ins.format == WalkFormat::kVop2 ? 0x100 + op : op;
+			if (ins.has_constant_word && ins.src[0].kind == OperandKind::kInline &&
+			    (ins.src[0].index == kDpp16 || ins.src[0].index == kDpp8 || ins.src[0].index == kDpp8Fi))
+				dpp++;
+			if (op3 < 0x100)
+				compares++;
+			else if (op3 == 0x182 || op3 == 0x360 || op3 == 0x361 || op3 == 0x365 || op3 == 0x366 || op3 == 0x377 ||
+			         op3 == 0x378)
+				lane++;
+			else if (op3 == 0x181 || op3 == 0x101 || op3 == 0x1e5)
+				moves++;
+			else if ((op3 >= 0x1a5 && op3 <= 0x1b6) || op3 == 0x1a0)
+				transcendental++;
+			else if ((op3 >= 0x185 && op3 <= 0x194) || op3 == 0x12f || op3 == 0x15e || op3 == 0x368 || op3 == 0x369 ||
+			         op3 == 0x36a || op3 == 0x36b || (op3 >= 0x1d0 && op3 <= 0x1d3))
+				conversion++;
+			else if ((op3 >= 0x132 && op3 <= 0x13a) || (op3 >= 0x1d4 && op3 <= 0x1df) || op3 == 0x34b ||
+			         (op3 >= 0x351 && op3 <= 0x357 && op3 != 0x352 && op3 != 0x353 && op3 != 0x355 && op3 != 0x356))
+				f16++;
+			else if ((op3 >= 0x103 && op3 <= 0x108) || op3 == 0x10f || op3 == 0x110 || (op3 >= 0x11f && op3 <= 0x121) ||
+			         (op3 >= 0x12b && op3 <= 0x12d) || op3 == 0x140 || op3 == 0x141 || op3 == 0x14b || op3 == 0x151 ||
+			         op3 == 0x154 || op3 == 0x157 || op3 == 0x15f || op3 == 0x16d || op3 == 0x16f || op3 == 0x362 ||
+			         op3 == 0x1bf || op3 == 0x1c0)
+				f32++;
+			else if ((op3 >= 0x109 && op3 <= 0x11e) || (op3 >= 0x125 && op3 <= 0x12a) || (op3 >= 0x142 && op3 <= 0x14f) ||
+			         (op3 >= 0x152 && op3 <= 0x15d) || (op3 >= 0x169 && op3 <= 0x16c) || op3 == 0x176 || op3 == 0x177 ||
+			         op3 == 0x178 || (op3 >= 0x2ff && op3 <= 0x319) || (op3 >= 0x340 && op3 <= 0x347) || op3 == 0x363 ||
+			         op3 == 0x364 || (op3 >= 0x36d && op3 <= 0x37f) || (op3 >= 0x1b7 && op3 <= 0x1bb))
+				integer++;
+			else
+				other_valu++;
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	unsigned srv = 0, uav = 0, cbv = 0, samplers = 0;
+	for (auto &e : in.tables.resources)
+	{
+		if (e.resource_class == 0)
+			srv++;
+		else if (e.resource_class == 3)
+			uav++;
+		else if (e.resource_class == 2)
+			cbv++;
+		else if (e.resource_class == 1)
+			samplers++;
+	}
+	unsigned tables = 0, constants = 0, addresses = 0, fixed = 0, heaps = 0, sampler_tables = 0;
+	for (auto &e : in.tables.layout)
+	{
+		if (e.kind == 3)
+			tables++;
+		else if (e.kind == 0)
+			constants++;
+		else if (e.kind == 1)
+			addresses++;
+		else if (e.kind == 4)
+			fixed++;
+		else if (e.kind == 5)
+			heaps++;
+		else if (e.kind == 6)
+			sampler_tables++;
+	}
+
+	std::string s;
+	char line[400];
+	snprintf(line, sizeof(line),
+	         "  shape: %u instructions, %u branches (%u back to an earlier place), %u ends, %u barriers; threads %u x %u "
+	         "x %u; scalar work %u; scalar loads by address %u, from buffers %u, other %u%s%s%s\n",
+	         n_instr, branches, loops, ends, barriers, in.threads[0], in.threads[1], in.threads[2], scalar, s_load,
+	         s_buffer_load, s_other, getpc ? ", reads its own code address" : "", setpc ? ", jumps to an address" : "",
+	         messages ? ", messages to the hardware" : "");
+	s += line;
+	snprintf(line, sizeof(line),
+	         "  reads: buffers %u, pictures %u, samples %u (at a level %u, with derivatives %u, by neighbouring lanes %u, "
+	         "compared %u), gathers %u, picture sizes %u, ray tests %u, group memory %u, global memory %u\n",
+	         buf_load, img_load, sample, sample_level, sample_grad, sample_implicit, sample_compare, gather, img_size, ray,
+	         lds_read, glob_load);
+	s += line;
+	snprintf(line, sizeof(line),
+	         "  writes: buffers %u, pictures %u, group memory %u, global memory %u, scratch %u, exports %u; atomics: "
+	         "buffers %u, pictures %u, group memory %u, global memory %u\n",
+	         buf_store, img_store, lds_write, glob_store, scratch_access, exports, buf_atomic, img_atomic, lds_atomic,
+	         glob_atomic);
+	s += line;
+	snprintf(line, sizeof(line),
+	         "  vector work: float %u, transcendental %u, conversions %u, 16-bit float %u, packed 16-bit %u, integer and "
+	         "bits %u, compares %u, moves and selects %u, lane functions %u, lane exchanges %u, DPP %u, other %u\n",
+	         f32, transcendental, conversion, f16, packed, integer, compares, moves, lane, lane_exchange, dpp, other_valu);
+	s += line;
+	snprintf(line, sizeof(line),
+	         "  declared: %u read-only, %u writable, %u constant buffers, %u samplers; root parameters: %u table places, "
+	         "%u constants, %u addresses, %u fixed samplers, %u heaps, %u sampler tables\n",
+	         srv, uav, cbv, samplers, tables, constants, addresses, fixed, heaps, sampler_tables);
+	s += line;
+	if (!four.empty())
+		s += "  s0..s3: " + four + "\n";
+	return s;
+}
+
 // ---------------------------------------------------------------------------------------------------- the shader
 
 // What the PC needs to know about the shader besides its code: the entry point with its thread-group size and
@@ -4967,10 +5278,11 @@ Module *parseXboxMachineCode(LLVMContext &context, const void *data, size_t size
 	else
 		note_door_result(false, door.reason(), std::string(label) + door.where() + detail);
 	const int category = door.lane_category();
+	const std::string outcome =
+	    made ? "made (" + door.summary() + ")" : "not made: " + door.reason() + door.where() + detail;
+	note_analysis(label, kLaneCategories[category], outcome, door.analysis());
 	if (g_readings_left[category].load() > 0)
-		note_reading(category, label,
-		             made ? "made (" + door.summary() + ")" : "not made: " + door.reason() + door.where() + detail,
-		             door.reading());
+		note_reading(category, label, outcome, door.reading());
 	return made ? module : nullptr;
 }
 
