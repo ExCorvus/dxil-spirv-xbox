@@ -3189,10 +3189,19 @@ bool Door::emit_sopk(const MInst &ins)
 	case 19: case 21:
 	{
 		// Writing a hardware register: the floating-point mode (register 1) changes rounding and denormals only.
+		// The flat-scratch base (registers 20 and 21, FLAT_SCR_LO / HI in AMD's public register list for RDNA 2):
+		// where the shader's private scratch memory starts. On the PC the graphics driver gives each shader its
+		// scratch memory and sets its place itself, so the PC shader carries nothing for it - the answer the weave's
+		// drawing translator gives since 2026-12-01 (its store: every drawing shader that writes a hardware register
+		// sets register 20 to 0). ExCorvus, 2026-12-01: "yes, i agree". A read or write of scratch memory is its own
+		// instruction. Any other register is refused, named.
 		unsigned hwreg = ins.immediate & 0x3f;
-		if (hwreg == 1)
+		if (hwreg == 1 || hwreg == 20 || hwreg == 21)
 			return true;
-		return refuse_at(ins, "a write to a hardware register other than the floating-point mode");
+		char text[96];
+		snprintf(text, sizeof(text), "a write to hardware register %u (not the floating-point mode or the flat-scratch base)",
+		         hwreg);
+		return refuse_at(ins, text);
 	}
 	case 18: return refuse_at(ins, "a read of a hardware register");
 	default: return refuse_at(ins, "a scalar operation with a constant this door does not read");

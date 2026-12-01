@@ -379,8 +379,15 @@ void decode_fields(Instruction* ins) {
             break;
         }
         case WalkFormat::kSopk: {
-            // SOPK_Real32: simm16 [15:0], sdst [22:16], opcode [27:23].
-            set_destination(ins, scalar_field((w0 >> 16) & 0x7Fu));
+            // SOPK_Real32: simm16 [15:0], sdst [22:16], opcode [27:23]. The two that set a hardware register write no
+            // scalar register (public instruction set, RDNA 2): s_setreg_b32 (19) reads the field as its source,
+            // s_setreg_imm32_b32 (21) does not use it (its value is the constant word that follows). As in the weave's
+            // reader since 2026-12-01.
+            if (ins->opcode == 19) {
+                add_source(ins, 0, scalar_field((w0 >> 16) & 0x7Fu));
+            } else if (ins->opcode != 21) {
+                set_destination(ins, scalar_field((w0 >> 16) & 0x7Fu));
+            }
             ins->has_immediate = true;
             ins->immediate = w0 & 0xFFFFu;
             break;

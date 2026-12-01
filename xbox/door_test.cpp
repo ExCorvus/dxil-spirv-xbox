@@ -707,8 +707,19 @@ int main(int argc, char **argv)
 				return true;
 		return false;
 	};
+	// The images shader with s_setreg_imm32_b32 first: into the flat-scratch base (hardware register 20, all 32 bits,
+	// to 0, as the program's shaders do) it is the driver's and the shader is made; into another register (2, STATUS)
+	// it is refused, the register named.
+	Shader flat_scratch = images;
+	flat_scratch.name = "door_setreg_flat_scratch";
+	flat_scratch.code.insert(flat_scratch.code.begin(), { 0xB0000000u | (21u << 23) | (20u | (0u << 6) | (31u << 11)), 0u });
+	Shader other_register = images;
+	other_register.name = "door_setreg_other_register";
+	other_register.code.insert(other_register.code.begin(), { 0xB0000000u | (21u << 23) | (2u | (0u << 6) | (0u << 11)), 1u });
+	other_register.expect_made = false;
+
 	int failures = 0;
-	for (const Shader *s : { &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	for (const Shader *s : { &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,
