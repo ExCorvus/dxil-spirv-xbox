@@ -976,8 +976,8 @@ uint8_t Door::table_class(unsigned root_reg, uint32_t offset_bytes, uint8_t *dwo
 
 // The descriptor in scalar registers first_reg.. as a PC handle. `want_cls` is the class the instruction itself
 // asks for (-1: whatever the table says; 3: a write, which only a writable descriptor takes; 0: a sample or a
-// gather, which only a read-only view takes, used for a description from the resource heap; for the tables it is
-// taken as -1). A buffer descriptor the program built from a root buffer's address becomes that root buffer, with the
+// gather, which only a read-only view takes; 2: words read with the scalar buffer load. 0 and 2 settle a description
+// from the resource heap (heap_handle); for the tables they are taken as -1). A buffer descriptor the program built from a root buffer's address becomes that root buffer, with the
 // address's byte offset in *base_offset. A class that neither the shader's table nor the instruction settles is not
 // guessed.
 bool Door::descriptor_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls,
@@ -1058,7 +1058,8 @@ bool Door::descriptor_handle(const MInst &ins, unsigned first_reg, unsigned word
 // description lies in the first half of a place, a raw or constant buffer's in the second, on the PC
 // (packed_raw_buffer_offset) as in the program; either half names the same place. Read-only or writable is settled
 // by what the instruction does, by Windows' own rules: a sample or a gather takes a read-only view, a write or an
-// atomic a writable one. A plain read is not settled by that, and says so ("not yet").
+// atomic a writable one, and words read with the scalar buffer load a read-only view (it can only read). Any other
+// plain read is not settled by that, and says so ("not yet").
 bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls, DXIL::ResourceKind kind,
                        Value **h, DXIL::ResourceType *cls_out, DXIL::ComponentType comp)
 {
@@ -1076,6 +1077,16 @@ bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int
 		t = DXIL::ResourceType::UAV;
 	else if (want_cls == 0)
 		t = DXIL::ResourceType::SRV;
+	else if (want_cls == 2)
+	{
+		// Words read with the scalar buffer load (s_buffer_load), the instruction the compiler uses for a block of
+		// constants: it only reads, so the view is read only. The program writes its constant blocks' descriptions
+		// into the second half of a heap place itself, and the graphics library keeps a constant block's and a raw
+		// buffer's description there alike (packed_raw_buffer_offset), the same bytes: a read-only raw buffer view at
+		// that place reads them, whichever of the two the program put there (ExCorvus, 2026-12-01: "let's go").
+		t = DXIL::ResourceType::SRV;
+		kind = DXIL::ResourceKind::RawBuffer;
+	}
 	else
 		return refuse_at(ins, "a description taken from the resource heap by number and only read: read-only or "
 		                      "writable is not known yet");

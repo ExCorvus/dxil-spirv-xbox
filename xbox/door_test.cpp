@@ -866,6 +866,26 @@ int main(int argc, char **argv)
 	colour_turn.code.insert(colour_turn.code.end() - 3, { 0x100808FFu, 0x3FB374BCu,    // v_mul_f32 v4, 1.402, v4
 	                                                      0x100A0AFFu, 0x3FE2D0E5u }); // v_mul_f32 v5, 1.772, v5
 
+	// Constants read through a description from the resource heap: the description from the second half of place 0
+	// of the heap (byte 0x10), one word read from it with s_buffer_load_dword, and written into a writable buffer from
+	// the second half of place 1. Made: a read-only view of place 0 (the scalar buffer load only reads).
+	Shader heap_constants = {
+		"door_heap_constants_read",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF4080201u, 0xFA000010u,  // s_load_dwordx4 s[8:11], s[2:3], 0x10
+			0xF4080301u, 0xFA000030u,  // s_load_dwordx4 s[12:15], s[2:3], 0x30
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xF4200404u, 0xFA000000u,  // s_buffer_load_dword s16, s[8:11], 0x0
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0x7E040210u,               // v_mov_b32 v2, s16
+			0x34020082u,               // v_lshlrev_b32 v1, 2, v0
+			0xE0701000u, 0x80030201u,  // buffer_store_dword v2, v1, s[12:15], 0 offen
+			0xBF810000u,               // s_endpgm
+		},
+		{ { 5, 0, 1, 0, 2 } }, {}, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
 	// Both vendors' lane forms woven into one shader: the images shader with s_mov_b32 exec_lo, exec_lo (a 32-lane
 	// form) and s_mov_b64 exec, exec (a 64-lane form) first, both changing nothing, is made: in the size the shader
 	// declares (32 here), else in the vendor's form (AMD's 64 lanes by default).
@@ -875,7 +895,7 @@ int main(int argc, char **argv)
 	                                                  0xBE800000u | (126u << 16) | (4u << 8) | 126u });
 
 	int failures = 0;
-	for (const Shader *s : { &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
+	for (const Shader *s : { &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
