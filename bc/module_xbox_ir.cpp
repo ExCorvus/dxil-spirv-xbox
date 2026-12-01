@@ -392,6 +392,7 @@ private:
 	bool read_setup_words();
 	bool check_inputs();
 	bool named_by_table(unsigned reg) const;
+	int fixed_sampler_table() const;
 	bool given_at_start(unsigned reg) const;
 
 	// Loops the program can enter at more than one place (find_front_doors). Nodes are the blocks (0 to the count of
@@ -1943,9 +1944,9 @@ bool Door::named_by_table(unsigned reg) const
 {
 	for (auto &e : in.tables.layout)
 	{
-		if (e.kind == 4)
-			continue;  // a static sampler arrives in no register
-		const unsigned n = e.kind == 0 ? e.count : e.kind == 1 ? 2u : 1u;
+		// A fixed sampler (kind 4) arrives through the table of fixed samplers whose address is in the pair at its
+		// register (fixed_sampler_table); until 2026-12-01 taken to arrive in no register.
+		const unsigned n = e.kind == 0 ? e.count : (e.kind == 1 || e.kind == 4) ? 2u : 1u;
 		if (reg >= e.scalar_register && reg < unsigned(e.scalar_register) + n)
 			return true;
 	}
@@ -2279,9 +2280,61 @@ bool Door::given_at_start(unsigned reg) const
 	       int(reg) == tgid_reg[2] || int(reg) == tg_size_reg || int(reg) == scratch_reg;
 }
 
+// The table of the root signature's fixed samplers. The module's own first table says it: each fixed sampler (kind 4)
+// arrives through the pair of registers in the low byte of its last word (s0:s1 in every shader seen), at the place its
+// second byte numbers, which is its number in the root signature's list (16 bytes a sampler; FINDINGS 2026-12-01 "the
+// console system's own table in s0:s1"). On the PC the driver gives the fixed samplers from the root signature itself;
+// the weave declares fixed sampler number k as register k of space kFixedSamplerSpace (d3d12_xs.cpp,
+// program_layout_signature). Taken as such a table only when all fixed samplers name the same pair and every load
+// through it takes one whole sampler (16 bytes at a 16-byte place), and the pair is read for nothing else; otherwise its
+// loads stay untraced and are refused by name. Returns the pair's first register, or -1.
+static constexpr uint16_t kFixedSamplerSpace = 1024;
+
+int Door::fixed_sampler_table() const
+{
+	int base = -1;
+	for (auto &e : in.tables.layout)
+	{
+		if (e.kind != 4)
+			continue;
+		if (base >= 0 && unsigned(base) != e.scalar_register)
+			return -1;
+		base = int(e.scalar_register);
+	}
+	if (base < 0 || base + 1 > int(kLastSgpr) || (base & 1))
+		return -1;
+	for (auto &ins : code())
+	{
+		const bool through = ins.format == WalkFormat::kSmem && ins.smem.sbase * 2 == unsigned(base);
+		if (through)
+		{
+			if (ins.opcode != 2 || (ins.smem.offset & 15) != 0 || ins.smem.soffset != kNull)
+				return -1;
+			continue;
+		}
+		std::array<bool, 128> rs{}, ws{};
+		std::array<bool, 256> rv{}, wv{};
+		register_use(ins, rs, ws, rv, wv);
+		if (rs[base] || rs[base + 1])
+			return -1;
+	}
+	return base;
+}
+
 Facts Door::entry_facts() const
 {
 	Facts f;
+	const int fixed = fixed_sampler_table();
+	if (fixed >= 0)
+	{
+		Fact x;
+		x.space = kFixedSamplerSpace;
+		x.root_reg = uint16_t(fixed);
+		x.kind = FactKind::SamplerTable;
+		f[fixed] = x;
+		x.kind = FactKind::SamplerTableHi;
+		f[fixed + 1] = x;
+	}
 	for (auto &e : in.tables.layout)
 	{
 		unsigned r = e.scalar_register;
@@ -5208,6 +5261,13 @@ std::string Door::reading() const
 		words("between the header and the record", 0x78, std::min<size_t>(record, 0x78 + 0x100));
 	if (code_at > record)
 		words("the record, and what follows it up to the code", record, std::min<size_t>(code_at, record + 0x200));
+	{
+		// What follows the program inside the module (where a shader's own data would travel with its code), up to
+		// 2 KiB and a little more (the loads through s0:s1 reach byte 1928).
+		const size_t after = code_at + in.program.program_bytes;
+		if (after < m.size())
+			words("after the program, to the module's end or 2112 bytes", after, std::min<size_t>(m.size(), after + 0x840));
+	}
 	s += "  first table {kind, offset, count, register, last}:";
 	for (auto &e : in.tables.layout)
 	{

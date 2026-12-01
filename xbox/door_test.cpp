@@ -717,6 +717,27 @@ int main(int argc, char **argv)
 	other_register.name = "door_setreg_other_register";
 	other_register.code.insert(other_register.code.begin(), { 0xB0000000u | (21u << 23) | (2u | (0u << 6) | (0u << 11)), 1u });
 	other_register.expect_made = false;
+	// A fixed sampler as the module describes it: the first table's kind-4 entry (shader register s7) arrives through
+	// the pair s0:s1 (low byte of its last word) as number 1 (second byte); the program loads that sampler's 16 bytes
+	// at byte 16 of the table in s0:s1 and samples the texture of place 0 of the table in s2 with it, then writes the
+	// texture of place 1. Made: the sampler is the root signature's fixed sampler number 1.
+	Shader fixed_sampler = {
+		"door_fixed_sampler_in_s0",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF40C0201u, 0xFA000000u,  // s_load_dwordx8 s[8:15], s[2:3], 0x0
+			0xF40C0501u, 0xFA000020u,  // s_load_dwordx8 s[20:27], s[2:3], 0x20
+			0xF4080400u, 0xFA000010u,  // s_load_dwordx4 s[16:19], s[0:1], 0x10
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xF09C0F08u, 0x00820400u,  // image_sample_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:2D
+			0xF0201F08u, 0x00050400u,  // image_store v[4:7], v[0:1], s[20:27] dmask:0xf dim:2D unorm
+			0xBF810000u,               // s_endpgm
+		},
+		{ { 3, 0, 1, 0, 2 }, { 4, 0, 0, 7, (1u << 8) | 0u } },
+		{ { 0x0300, 0, 0, 0, 0x0208 }, { 0x0303, 8, 1, 0, 0x0208 } }, { 8, 8, 1 }, 32,
+		kUser4 | kTwoThreadNumbers, 0, false, true,
+	};
+
 	// Both vendors' lane forms woven into one shader: the images shader with s_mov_b32 exec_lo, exec_lo (a 32-lane
 	// form) and s_mov_b64 exec, exec (a 64-lane form) first, both changing nothing, is made: in the size the shader
 	// declares (32 here), else in the vendor's form (AMD's 64 lanes by default).
@@ -726,7 +747,7 @@ int main(int argc, char **argv)
 	                                                  0xBE800000u | (126u << 16) | (4u << 8) | 126u });
 
 	int failures = 0;
-	for (const Shader *s : { &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	for (const Shader *s : { &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,
