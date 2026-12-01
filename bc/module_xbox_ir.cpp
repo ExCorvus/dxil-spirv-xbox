@@ -68,6 +68,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -2028,7 +2029,51 @@ bool Door::check_inputs()
 		list += std::to_string(r);
 	}
 	if (!unnamed_user.empty())
-		return refuse("the program reads a user register its table does not name", unnamed_user);
+	{
+		// What the program does with them (said with the reason): the first instruction that reads each, and the
+		// scalar loads through a pair of them as an address, with the place in bytes each reads and how many words.
+		std::string uses;
+		for (unsigned r = 0; r < user_sgprs && r <= kLastSgpr; r++)
+		{
+			if (!input_s[r] || named_by_table(r) || !strong_s[r])
+				continue;
+			for (auto &ins : code())
+			{
+				std::array<bool, 128> rs{}, ws{};
+				std::array<bool, 256> rv{}, wv{};
+				register_use(ins, rs, ws, rv, wv);
+				if (!rs[r])
+					continue;
+				char one[96];
+				snprintf(one, sizeof(one), "; s%u first read by %s at 0x%x", r,
+				         ins.name ? ins.name : isa_format_name(ins.format), unsigned(ins.pc));
+				uses += one;
+				break;
+			}
+		}
+		std::set<std::pair<unsigned, uint32_t>> loads;
+		for (auto &ins : code())
+			if (ins.format == WalkFormat::kSmem && ins.smem.sbase * 2 < user_sgprs && !named_by_table(ins.smem.sbase * 2) &&
+			    loads.size() < 12)
+				loads.insert({ ins.smem.sbase * 2, ins.smem.offset });
+		for (auto &l : loads)
+		{
+			unsigned words = 0;
+			const char *name = "";
+			for (auto &ins : code())
+				if (ins.format == WalkFormat::kSmem && ins.smem.sbase * 2 == l.first && ins.smem.offset == l.second)
+				{
+					name = ins.name ? ins.name : "a scalar load";
+					words = ins.opcode <= 4 ? (1u << ins.opcode) : 0;
+					break;
+				}
+			char one[112];
+			snprintf(one, sizeof(one), "; %s through s[%u:%u] at byte %u (%u words)", name, l.first, l.first + 1,
+			         unsigned(l.second), words);
+			uses += one;
+		}
+		return refuse("the program reads a user register its table does not name", unnamed_user + uses);
+	}
 	if (!other.empty())
 		return refuse("the program reads a register at its start that its setup words do not give it", other);
 	if (reads_tg_size && !wave)
