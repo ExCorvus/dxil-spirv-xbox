@@ -280,6 +280,41 @@ void log_line(void *, dxil_spv_log_level, const char *msg)
 	std::printf("    dxil-spirv: %s", msg);
 }
 
+// The graphics library's answer for a view taken from the resource heap by number, as vkd3d gives it in the port
+// (libs/vkd3d-shader/dxil.c, dxil_resource_is_global_heap): a binding over the whole heap (register, space and count
+// all UINT32_MAX) is answered from the heap; here in a set of its own for read-only and for writable views. Every
+// other binding gets dxil-spirv's own default answer (dxil_spirv_c.cpp), so the other tests run as before.
+bool whole_heap(const dxil_spv_d3d_binding &d)
+{
+	return d.register_index == UINT32_MAX && d.register_space == UINT32_MAX && d.range_size == UINT32_MAX;
+}
+
+dxil_spv_bool srv_answer(void *, const dxil_spv_d3d_binding *d, dxil_spv_srv_vulkan_binding *v)
+{
+	*v = {};
+	const bool heap = whole_heap(*d);
+	v->buffer_binding.set = heap ? 10 : d->register_space;
+	v->buffer_binding.binding = heap ? 0 : d->register_index;
+	v->buffer_binding.bindless.use_heap = heap ? DXIL_SPV_TRUE : DXIL_SPV_FALSE;
+	v->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+	return DXIL_SPV_TRUE;
+}
+
+dxil_spv_bool uav_answer(void *, const dxil_spv_uav_d3d_binding *d, dxil_spv_uav_vulkan_binding *v)
+{
+	*v = {};
+	const bool heap = whole_heap(d->d3d_binding);
+	v->buffer_binding.set = heap ? 11 : d->d3d_binding.register_space;
+	v->buffer_binding.binding = heap ? 0 : d->d3d_binding.register_index;
+	v->buffer_binding.bindless.use_heap = heap ? DXIL_SPV_TRUE : DXIL_SPV_FALSE;
+	v->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+	v->counter_binding.set = heap ? 12 : d->d3d_binding.register_space + 1;
+	v->counter_binding.binding = heap ? 0 : d->d3d_binding.register_index;
+	v->counter_binding.bindless.use_heap = heap ? DXIL_SPV_TRUE : DXIL_SPV_FALSE;
+	v->counter_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
+	return DXIL_SPV_TRUE;
+}
+
 // Returns true when the shader came out as the test expects.
 bool run(const Shader &s, const std::string &folder)
 {
@@ -292,7 +327,9 @@ bool run(const Shader &s, const std::string &folder)
 	bool made = false;
 	if (dxil_spv_parse_dxil_blob(c.data(), c.size(), &blob) == DXIL_SPV_SUCCESS &&
 	    dxil_spv_create_converter(blob, &converter) == DXIL_SPV_SUCCESS &&
-	    dxil_spv_converter_run(converter) == DXIL_SPV_SUCCESS)
+	    (dxil_spv_converter_set_srv_remapper(converter, srv_answer, nullptr),
+	     dxil_spv_converter_set_uav_remapper(converter, uav_answer, nullptr),
+	     dxil_spv_converter_run(converter) == DXIL_SPV_SUCCESS))
 	{
 		dxil_spv_compiled_spirv spirv = {};
 		if (dxil_spv_converter_get_compiled_spirv(converter, &spirv) == DXIL_SPV_SUCCESS && spirv.size)
@@ -776,6 +813,51 @@ int main(int argc, char **argv)
 		kUser4 | kTwoThreadNumbers, 0, false, true,
 	};
 
+	// The resource heap taken by number: the module's first table names the heap itself in s2 (kind 5). The fixed
+	// sampler shader with its two pictures taken from places 0 and 1 of the heap instead of a table: the sampled one
+	// is a read-only view, the written one a writable view, by what the instructions do. Made: "view number 0 / 1 of
+	// the heap", which the graphics library answers.
+	Shader heap_sample_and_store = fixed_sampler;
+	heap_sample_and_store.name = "door_heap_sample_and_store";
+	heap_sample_and_store.first = { { 5, 0, 1, 0, 2 }, { 4, 0, 0, 7, (1u << 8) | 0u } };
+	heap_sample_and_store.second = {};
+	// The images shader with the heap in s2: its first picture is only read, so read-only or writable is not known:
+	// "not yet", not made.
+	Shader heap_only_read = images;
+	heap_only_read.name = "door_heap_only_read_not_yet";
+	heap_only_read.first = { { 5, 0, 1, 0, 2 } };
+	heap_only_read.second = {};
+	heap_only_read.expect_made = false;
+	// A picture written at a place the shader computes itself: root constant s0 times 32 as the load's offset
+	// register. Made: view number s0 of the heap.
+	Shader heap_computed_place = {
+		"door_heap_store_at_computed_place",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0x8F058500u,               // s_lshl_b32 s5, s0, 5
+			0xF40C0401u, 0x0A000000u,  // s_load_dwordx8 s[16:23], s[2:3], s5
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xF0201F08u, 0x00040400u,  // image_store v[4:7], v[0:1], s[16:23] dmask:0xf dim:2D unorm
+			0xBF810000u,               // s_endpgm
+		},
+		{ { 0, 0, 1, 0, 0 }, { 5, 0, 1, 0, 2 } }, {}, { 8, 8, 1 }, 32, kUser4 | kTwoThreadNumbers, 0, false, true,
+	};
+	// A raw buffer written through the second half of place 1 of the heap (byte 0x30), where both the program and
+	// the graphics library keep a buffer's description. Made: view number 1 of the heap, a writable buffer.
+	Shader heap_buffer_second_half = {
+		"door_heap_buffer_second_half",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF4080201u, 0xFA000030u,  // s_load_dwordx4 s[8:11], s[2:3], 0x30
+			0x34020082u,               // v_lshlrev_b32 v1, 2, v0
+			0x7E040D00u,               // v_cvt_f32_u32 v2, v0
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xE0701000u, 0x80020201u,  // buffer_store_dword v2, v1, s[8:11], 0 offen
+			0xBF810000u,               // s_endpgm
+		},
+		{ { 5, 0, 1, 0, 2 } }, {}, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
 	// Both vendors' lane forms woven into one shader: the images shader with s_mov_b32 exec_lo, exec_lo (a 32-lane
 	// form) and s_mov_b64 exec, exec (a 64-lane form) first, both changing nothing, is made: in the size the shader
 	// declares (32 here), else in the vendor's form (AMD's 64 lanes by default).
@@ -785,7 +867,8 @@ int main(int argc, char **argv)
 	                                                  0xBE800000u | (126u << 16) | (4u << 8) | 126u });
 
 	int failures = 0;
-	for (const Shader *s : { &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	for (const Shader *s : { &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
+	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,

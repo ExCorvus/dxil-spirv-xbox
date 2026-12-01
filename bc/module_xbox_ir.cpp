@@ -232,7 +232,9 @@ enum class FactKind : uint8_t
 	SamplerTableHi,
 	RootBuffer,  // a root buffer's address (root parameter `space`), low half
 	RootBufferHi,
-	Desc,        // word `word` of a descriptor taken from a table; its place is in the register's shadow variable
+	Heap,        // the resource heap's own address (the module's first table, kind 5), low half
+	Desc,        // word `word` of a descriptor taken from a table, or from the resource heap (`heap`); its place is in
+	             // the register's shadow variable
 	SamplerDesc, // word `word` of a sampler taken from a sampler table; place in the shadow
 	Conflict     // different on different paths
 };
@@ -246,10 +248,11 @@ struct Fact
 	uint16_t space = 0;       // root parameter number
 	uint16_t root_reg = 0xffff; // the scalar register the root parameter arrived in
 	uint32_t stride = 0;      // for Desc and RootBuffer: the element size the shader's second table gives (0 none)
+	bool heap = false;        // for Desc: taken from the resource heap by number, not from a table
 	bool operator==(const Fact &o) const
 	{
 		return kind == o.kind && word == o.word && cls == o.cls && dwords == o.dwords && space == o.space &&
-		       root_reg == o.root_reg && stride == o.stride;
+		       root_reg == o.root_reg && stride == o.stride && heap == o.heap;
 	}
 	bool operator!=(const Fact &o) const { return !(*this == o); }
 };
@@ -541,6 +544,8 @@ private:
 	bool descriptor_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls,
 	                       DXIL::ResourceKind kind, Value **h, DXIL::ResourceType *cls_out, Value **base_offset,
 	                       DXIL::ComponentType comp = DXIL::ComponentType::F32);
+	bool heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls, DXIL::ResourceKind kind,
+	                 Value **h, DXIL::ResourceType *cls_out, DXIL::ComponentType comp);
 	bool sampler_handle(const MInst &ins, unsigned first_reg, Value **h);
 
 	// the memory the group shares
@@ -956,9 +961,11 @@ uint8_t Door::table_class(unsigned root_reg, uint32_t offset_bytes, uint8_t *dwo
 }
 
 // The descriptor in scalar registers first_reg.. as a PC handle. `want_cls` is the class the instruction itself
-// asks for (-1: whatever the table says; 3: a write, which only a writable descriptor takes). A buffer descriptor
-// the program built from a root buffer's address becomes that root buffer, with the address's byte offset in
-// *base_offset. A class that neither the shader's table nor the instruction settles is not guessed.
+// asks for (-1: whatever the table says; 3: a write, which only a writable descriptor takes; 0: a sample or a
+// gather, which only a read-only view takes, used for a description from the resource heap; for the tables it is
+// taken as -1). A buffer descriptor the program built from a root buffer's address becomes that root buffer, with the
+// address's byte offset in *base_offset. A class that neither the shader's table nor the instruction settles is not
+// guessed.
 bool Door::descriptor_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls,
                              DXIL::ResourceKind kind, Value **h, DXIL::ResourceType *cls_out, Value **base_offset,
                              DXIL::ComponentType comp)
@@ -967,6 +974,8 @@ bool Door::descriptor_handle(const MInst &ins, unsigned first_reg, unsigned word
 	if (first_reg + words - 1 > kLastSgpr)
 		return refuse_at(ins, "a descriptor in registers past the ordinary ones");
 	const Fact &f0 = facts[first_reg];
+	if (f0.kind == FactKind::Desc && f0.heap)
+		return heap_handle(ins, first_reg, words, want_cls, kind, h, cls_out, comp);
 	if (f0.kind == FactKind::RootBuffer)
 	{
 		// word 0 holds the root buffer's address: the program put the descriptor together itself.
@@ -1022,6 +1031,50 @@ bool Door::descriptor_handle(const MInst &ins, unsigned first_reg, unsigned word
 		kind = DXIL::ResourceKind::RawBuffer;
 	uint32_t r = range(t, kind, f0.space, 0, ~0u, kind == DXIL::ResourceKind::RawBuffer ? DXIL::ComponentType::U32 : comp);
 	*h = handle(t, r, read_shadow(first_reg));
+	*cls_out = t;
+	return true;
+}
+
+// A description the shader takes from the resource heap by number: the module's first table names the heap itself
+// (kind 5), and the program's root signature carries Windows' flag CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, which the
+// weave passes on unchanged. It is written in the card's own words for it, the shader language's "view number n of
+// the heap" (createHandleFromHeap, annotated with the kind of view), and Windows' graphics library answers it from
+// the heap the program set on its list; the weave adds nothing. The number is the place's: the shader's byte offset
+// from the heap's start divided by 32, the size of a place on both sides. A picture's or a typed buffer's
+// description lies in the first half of a place, a raw or constant buffer's in the second, on the PC
+// (packed_raw_buffer_offset) as in the program; either half names the same place. Read-only or writable is settled
+// by what the instruction does, by Windows' own rules: a sample or a gather takes a read-only view, a write or an
+// atomic a writable one. A plain read is not settled by that, and says so ("not yet").
+bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls, DXIL::ResourceKind kind,
+                       Value **h, DXIL::ResourceType *cls_out, DXIL::ComponentType comp)
+{
+	const Fact &f0 = facts[first_reg];
+	if (!(f0.word == 0 || (words == 4 && f0.word == 4)))
+		return refuse_at(ins, "a description from the resource heap that does not begin at a half of its place");
+	for (unsigned i = 1; i < words; i++)
+	{
+		const Fact &fi = facts[first_reg + i];
+		if (fi.kind != FactKind::Desc || !fi.heap || fi.word != f0.word + i)
+			return refuse_at(ins, "a description from the resource heap whose words do not come from one place");
+	}
+	DXIL::ResourceType t;
+	if (want_cls == 3)
+		t = DXIL::ResourceType::UAV;
+	else if (want_cls == 0)
+		t = DXIL::ResourceType::SRV;
+	else
+		return refuse_at(ins, "a description taken from the resource heap by number and only read: read-only or "
+		                      "writable is not known yet");
+	Value *place = read_shadow(first_reg);
+	Value *from_heap = dx(DXIL::Op::CreateHandleFromHeap, t_handle(), nullptr, { place, cb(false), cb(false) });
+	// The view's properties as the shader language packs them: the kind in the low byte, bit 12 for a writable
+	// view; then the component type for a picture or a typed buffer.
+	const bool raw = kind == DXIL::ResourceKind::RawBuffer || kind == DXIL::ResourceKind::StructuredBuffer;
+	const uint32_t type = (uint32_t(kind) & 0xff) | (t == DXIL::ResourceType::UAV ? (1u << 12) : 0u);
+	const uint32_t params = raw ? 0u : (uint32_t(comp) & 0xff);
+	auto *props_type = StructType::get(ctx, { t_i32(), t_i32() }, "dx.types.ResourceProperties");
+	auto *props = ctx.construct<ConstantAggregate>(props_type, Vector<Value *>{ c32(type), c32(params) });
+	*h = dx(DXIL::Op::AnnotateHandle, t_handle(), nullptr, { from_heap, props });
 	*cls_out = t;
 	return true;
 }
@@ -2373,6 +2426,11 @@ Facts Door::entry_facts() const
 			x.kind = FactKind::Table;
 			f[r] = x;
 			break;
+		case 5:
+			// The resource heap itself, taken by number (heap_handle).
+			x.kind = FactKind::Heap;
+			f[r] = x;
+			break;
 		case 6:
 			x.kind = FactKind::SamplerTable;
 			f[r] = x;
@@ -2394,7 +2452,7 @@ void Door::transfer(const MInst &ins, Facts &f) const
 		return Fact();
 	};
 	auto is_addr = [](FactKind k) {
-		return k == FactKind::Table || k == FactKind::SamplerTable || k == FactKind::RootBuffer;
+		return k == FactKind::Table || k == FactKind::SamplerTable || k == FactKind::RootBuffer || k == FactKind::Heap;
 	};
 	auto is_hi = [](FactKind k) {
 		return k == FactKind::TableHi || k == FactKind::SamplerTableHi || k == FactKind::RootBufferHi;
@@ -2474,6 +2532,16 @@ void Door::transfer(const MInst &ins, Facts &f) const
 					x.dwords = dwords;
 					x.stride = element_size(base.root_reg, place / 4, 3);
 				}
+			}
+			else if (op <= 4 && base.kind == FactKind::Heap)
+			{
+				// From the resource heap: the word within its 32-byte place; no table says its class or size.
+				uint32_t imm = ins.smem.offset & 0x1fffff;
+				x.kind = FactKind::Desc;
+				x.heap = true;
+				x.space = base.space;
+				x.root_reg = base.root_reg;
+				x.word = uint8_t((((imm & 31) / 4) + i) & 7);
 			}
 			else if (op <= 4 && base.kind == FactKind::SamplerTable)
 			{
@@ -3419,9 +3487,10 @@ bool Door::emit_smem(const MInst &ins)
 	if (base > kLastSgpr)
 		return refuse_at(ins, "a scalar load from an address in special registers");
 	Value *at = add(add(rs(base), c32(uint32_t(imm))), soff);
-	if (f.kind == FactKind::Table)
+	if (f.kind == FactKind::Table || f.kind == FactKind::Heap)
 	{
-		// Descriptors: each register gets the place it came from (32 bytes to a place).
+		// Descriptors: each register gets the place it came from (32 bytes to a place), in a table or in the
+		// resource heap.
 		for (unsigned i = 0; i < n; i++)
 		{
 			Value *place = lshr(add(at, c32(4 * i)), c32(5));
@@ -5114,7 +5183,7 @@ bool Door::emit_mimg(const MInst &ins)
 			return refuse_at(ins, "a sample from a multisampled image");
 		if (m.unorm)
 			return refuse_at(ins, "a sample with coordinates in texels");
-		if (!descriptor_handle(ins, first_reg, 8, -1, kind, &h, &cls, &base))
+		if (!descriptor_handle(ins, first_reg, 8, 0, kind, &h, &cls, &base))
 			return false;
 		if (cls != DXIL::ResourceType::SRV)
 			return refuse_at(ins, "a sample from an image that is no read-only view");
@@ -5198,7 +5267,7 @@ bool Door::emit_mimg(const MInst &ins)
 		default:
 			return refuse_at(ins, "a gather whose mask names more than one component");
 		}
-		if (!descriptor_handle(ins, first_reg, 8, -1, kind, &h, &cls, &base))
+		if (!descriptor_handle(ins, first_reg, 8, 0, kind, &h, &cls, &base))
 			return false;
 		if (cls != DXIL::ResourceType::SRV)
 			return refuse_at(ins, "a gather from an image that is no read-only view");
