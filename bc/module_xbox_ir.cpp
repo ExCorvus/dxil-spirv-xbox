@@ -166,6 +166,16 @@ void note_analysis(const std::string &label, const char *category, const std::st
 	fclose(f);
 }
 
+// A shader that carries the numbers of the turn from brightness and colour layers to red, green and blue
+// (Door::colour_turn), said in the log with its fingerprint and what became of it: up to sixteen.
+void note_colour_turn(const std::string &label, const std::string &outcome, const std::string &turn)
+{
+	static std::atomic<int> said{ 0 };
+	if (said.fetch_add(1) < 16)
+		LOGE("xbox door: a shader that turns brightness and colour layers into red, green and blue (%s): %s; %s\n",
+		     label.c_str(), turn.c_str(), outcome.c_str());
+}
+
 // Up to sixteen shaders of each kind of lane work the code shows (Door::lane_category).
 std::atomic<int> g_readings_left[5] = { { 16 }, { 16 }, { 16 }, { 16 }, { 16 } };
 const char *const kLaneCategories[5] = { "no lane work", "32-lane forms only", "64-lane forms only",
@@ -304,6 +314,10 @@ public:
 	int lane_category() const;
 	// What the shader's code does, counted (see Door::analysis).
 	std::string analysis() const;
+	// Whether the shader turns a brightness layer and two colour layers into red, green and blue: the numbers of
+	// that turn it carries in its code, and how many pictures it reads and writes; empty when it carries fewer than
+	// two of the numbers (see Door::colour_turn).
+	std::string colour_turn() const;
 	std::string where() const
 	{
 		if (!why_has_pc)
@@ -5749,7 +5763,75 @@ std::string Door::analysis() const
 	s += line;
 	if (!four.empty())
 		s += "  s0..s3 as given at the start: " + four + "\n";
+	const std::string turn = colour_turn();
+	if (!turn.empty())
+		s += "  brightness and colour to red, green and blue: " + turn + "\n";
 	return s;
+}
+
+// The numbers of the turn from a brightness layer and two colour layers to red, green and blue, as the public
+// standards give them (ITU-R BT.601, BT.709 and BT.2020, full range and the studio range of 16 to 235), sought among
+// the constant words of the shader's code (a literal operand, or the constant of a multiply-add). A shader that
+// puts a video's layers together carries them, unless it takes them from a constant buffer. Two or more of them make
+// the shader one to name (ExCorvus, 2026-12-01, looking for the shader that puts the intro video's layers together).
+std::string Door::colour_turn() const
+{
+	struct Number
+	{
+		float value;
+		const char *name;
+	};
+	static const Number kNumbers[] = {
+		{ 1.402f, "1.402 (BT.601 red from colour)" },        { 0.344136f, "0.344 (BT.601 green from blue colour)" },
+		{ 0.714136f, "0.714 (BT.601 green from red colour)" }, { 1.772f, "1.772 (BT.601 blue from colour)" },
+		{ 1.164383f, "1.164 (studio range brightness)" },    { 1.596027f, "1.596 (BT.601 studio red)" },
+		{ 0.391762f, "0.392 (BT.601 studio green from blue)" }, { 0.812968f, "0.813 (BT.601 studio green from red)" },
+		{ 2.017232f, "2.017 (BT.601 studio blue)" },          { 1.5748f, "1.575 (BT.709 red from colour)" },
+		{ 0.187324f, "0.187 (BT.709 green from blue colour)" }, { 0.468124f, "0.468 (BT.709 green from red colour)" },
+		{ 1.8556f, "1.856 (BT.709 blue from colour)" },       { 1.792741f, "1.793 (BT.709 studio red)" },
+		{ 0.213249f, "0.213 (BT.709 studio green from blue)" }, { 0.532909f, "0.533 (BT.709 studio green from red)" },
+		{ 2.112402f, "2.112 (BT.709 studio blue)" },          { 1.4746f, "1.475 (BT.2020 red from colour)" },
+		{ 0.164553f, "0.165 (BT.2020 green from blue colour)" }, { 0.571353f, "0.571 (BT.2020 green from red colour)" },
+		{ 1.8814f, "1.881 (BT.2020 blue from colour)" },
+	};
+	constexpr size_t kCount = sizeof(kNumbers) / sizeof(kNumbers[0]);
+	std::array<bool, kCount> found{};
+	unsigned pictures_read = 0, pictures_written = 0;
+	for (auto &ins : code())
+	{
+		if (ins.format == WalkFormat::kMimg)
+		{
+			const unsigned op = ins.opcode;
+			if (op <= 0x05 || (op >= 0x20 && op <= 0x3f) || (op >= 0x40 && op <= 0x61) || (op >= 0x68 && op <= 0x6f) ||
+			    (op >= 0xa0 && op <= 0xbb) || (op >= 0xe8 && op <= 0xef))
+				pictures_read++;
+			else if (op >= 0x08 && op <= 0x0b)
+				pictures_written++;
+		}
+		if (!ins.has_constant_word)
+			continue;
+		float v = 0.0f;
+		memcpy(&v, &ins.constant_word, sizeof(v));
+		const float a = v < 0.0f ? -v : v;
+		for (size_t i = 0; i < kCount; i++)
+			if (a > kNumbers[i].value - 0.0012f && a < kNumbers[i].value + 0.0012f)
+				found[i] = true;
+	}
+	std::string names;
+	unsigned n = 0;
+	for (size_t i = 0; i < kCount; i++)
+		if (found[i])
+		{
+			names += n ? ", " : "";
+			names += kNumbers[i].name;
+			n++;
+		}
+	if (n < 2)
+		return std::string();
+	char tail[96];
+	snprintf(tail, sizeof(tail), "; it reads pictures %u times and writes pictures %u times", pictures_read,
+	         pictures_written);
+	return std::to_string(n) + " of the numbers (" + names + ")" + tail;
 }
 
 // ---------------------------------------------------------------------------------------------------- the shader
@@ -5917,6 +5999,9 @@ Module *parseXboxMachineCode(LLVMContext &context, const void *data, size_t size
 	const std::string outcome =
 	    made ? "made (" + door.summary() + ")" : "not made: " + door.reason() + door.where() + detail;
 	note_analysis(label, kLaneCategories[category], outcome, door.analysis());
+	const std::string turn = door.colour_turn();
+	if (!turn.empty())
+		note_colour_turn(label, outcome, turn);
 	if (g_readings_left[category].load() > 0)
 		note_reading(category, label, outcome, door.reading());
 	return made ? module : nullptr;

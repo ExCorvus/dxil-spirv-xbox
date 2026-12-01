@@ -858,6 +858,14 @@ int main(int argc, char **argv)
 		{ { 5, 0, 1, 0, 2 } }, {}, { 32, 1, 1 }, 32, kUser4, 0, false, true,
 	};
 
+	// The images shader with two numbers of the turn from brightness and colour to red, green and blue in its code
+	// (1.402 and 1.772 of BT.601, as literal operands of v_mul_f32) between its read and its write: made as before,
+	// and the log names it ("a shader that turns brightness and colour layers into red, green and blue").
+	Shader colour_turn = images;
+	colour_turn.name = "door_colour_turn_named";
+	colour_turn.code.insert(colour_turn.code.end() - 3, { 0x100808FFu, 0x3FB374BCu,    // v_mul_f32 v4, 1.402, v4
+	                                                      0x100A0AFFu, 0x3FE2D0E5u }); // v_mul_f32 v5, 1.772, v5
+
 	// Both vendors' lane forms woven into one shader: the images shader with s_mov_b32 exec_lo, exec_lo (a 32-lane
 	// form) and s_mov_b64 exec, exec (a 64-lane form) first, both changing nothing, is made: in the size the shader
 	// declares (32 here), else in the vendor's form (AMD's 64 lanes by default).
@@ -867,7 +875,7 @@ int main(int argc, char **argv)
 	                                                  0xBE800000u | (126u << 16) | (4u << 8) | 126u });
 
 	int failures = 0;
-	for (const Shader *s : { &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
+	for (const Shader *s : { &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
