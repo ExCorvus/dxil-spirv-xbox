@@ -717,6 +717,26 @@ int main(int argc, char **argv)
 	other_register.name = "door_setreg_other_register";
 	other_register.code.insert(other_register.code.begin(), { 0xB0000000u | (21u << 23) | (2u | (0u << 6) | (0u << 11)), 1u });
 	other_register.expect_made = false;
+	// A buffer read and written by element number (idxen): the description at place 0 of the table in s2, a writable
+	// buffer whose element size the second table gives as 16 bytes (word 3). Made: element v0 times 16. With no size
+	// given (0), refused by name.
+	Shader by_element = {
+		"door_buffer_by_element",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF4080401u, 0xFA000000u,  // s_load_dwordx4 s[16:19], s[2:3], 0x0
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xE0302000u, 0x80040200u,  // buffer_load_dword v2, v0, s[16:19], 0 idxen
+			0xE0702004u, 0x80040200u,  // buffer_store_dword v2, v0, s[16:19], 0 idxen offset:4
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2, { { 0x0303, 0, 0, 16, 0x0204 } }, { 64, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+	Shader by_element_no_size = by_element;
+	by_element_no_size.name = "door_refused_buffer_by_element_no_size";
+	by_element_no_size.second = { { 0x0303, 0, 0, 0, 0x0204 } };
+	by_element_no_size.expect_made = false;
+
 	// A fixed sampler as the module describes it: the first table's kind-4 entry (shader register s7) arrives through
 	// the pair s0:s1 (low byte of its last word) as number 1 (second byte); the program loads that sampler's 16 bytes
 	// at byte 16 of the table in s0:s1 and samples the texture of place 0 of the table in s2 with it, then writes the
@@ -747,7 +767,7 @@ int main(int argc, char **argv)
 	                                                  0xBE800000u | (126u << 16) | (4u << 8) | 126u });
 
 	int failures = 0;
-	for (const Shader *s : { &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	for (const Shader *s : { &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,

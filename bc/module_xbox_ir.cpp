@@ -245,10 +245,11 @@ struct Fact
 	uint8_t dwords = 0;       // for Desc: how many words the descriptor has (4 buffer, 8 image), 0 not known
 	uint16_t space = 0;       // root parameter number
 	uint16_t root_reg = 0xffff; // the scalar register the root parameter arrived in
+	uint32_t stride = 0;      // for Desc and RootBuffer: the element size the shader's second table gives (0 none)
 	bool operator==(const Fact &o) const
 	{
 		return kind == o.kind && word == o.word && cls == o.cls && dwords == o.dwords && space == o.space &&
-		       root_reg == o.root_reg;
+		       root_reg == o.root_reg && stride == o.stride;
 	}
 	bool operator!=(const Fact &o) const { return !(*this == o); }
 };
@@ -414,6 +415,7 @@ private:
 	bool run_facts();
 	const ModuleResourceEntry *second_table_entry(unsigned root_reg, uint32_t offset_words, uint8_t arrival) const;
 	uint8_t table_class(unsigned root_reg, uint32_t offset_bytes, uint8_t *dwords) const;
+	uint32_t element_size(unsigned root_reg, uint32_t offset_words, uint8_t arrival) const;
 
 	// ---------------------------------------------------------------------------------------------- emission
 	Function *func = nullptr;
@@ -908,6 +910,18 @@ const ModuleResourceEntry *Door::second_table_entry(unsigned root_reg, uint32_t 
 		if (r.arrival == arrival && r.scalar_register == root_reg && r.offset_words == offset_words)
 			return &r;
 	return nullptr;
+}
+
+// The element size of the buffer at a table place (arrival 3) or of a root buffer (arrival 1, place 0), from the
+// shader's own second table: the entry's word 3, which its compiler fills with the element's size for a read-only or
+// writable resource (0 for a constant buffer; e.g. 48, 176, 12, 68 for buffers; FINDINGS 2026-12-01 "element size").
+// The hardware takes the same size from the buffer's description, which the program made from the same declaration.
+uint32_t Door::element_size(unsigned root_reg, uint32_t offset_words, uint8_t arrival) const
+{
+	auto *r = second_table_entry(root_reg, offset_words, arrival);
+	if (!r || (r->resource_class != 0 && r->resource_class != 3))
+		return 0;
+	return r->word3;
 }
 
 // The class of the descriptor at a table place, from the shader's own second table: the entry for that place, or,
@@ -2347,6 +2361,7 @@ Facts Door::entry_facts() const
 		{
 		case 1:
 			x.kind = FactKind::RootBuffer;
+			x.stride = element_size(r, 0, 1);
 			f[r] = x;
 			if (r + 1 <= kLastSgpr)
 			{
@@ -2449,12 +2464,15 @@ void Door::transfer(const MInst &ins, Facts &f) const
 				x.word = uint8_t(((imm & 31) / 4) + i);
 				x.cls = table_class(base.root_reg, imm & ~31u, &dwords);
 				x.dwords = dwords;
+				x.stride = element_size(base.root_reg, (imm & ~31u) / 4, 3);
 				// A load of more than one descriptor: the words of the next place restart at 0.
 				if (x.word >= 8)
 				{
+					const uint32_t place = (imm & ~31u) + 32 * (((imm & 31) / 4 + i) / 8);
 					x.word = uint8_t(x.word & 7);
-					x.cls = table_class(base.root_reg, (imm & ~31u) + 32 * (((imm & 31) / 4 + i) / 8), &dwords);
+					x.cls = table_class(base.root_reg, place, &dwords);
 					x.dwords = dwords;
+					x.stride = element_size(base.root_reg, place / 4, 3);
 				}
 			}
 			else if (op <= 4 && base.kind == FactKind::SamplerTable)
@@ -4749,13 +4767,29 @@ bool Door::emit_mubuf(const MInst &ins, bool typed_format, uint32_t)
 		return true;
 	}
 
-	if (idxen)
-		return refuse_at(ins, "a buffer access by element number (the element's size is in the descriptor, which the "
-		                      "door does not read)");
+	// By element number (idxen): the hardware's place is the element number times the element size its description
+	// holds, plus the offsets. That size is the one the shader's own second table gives for the place the description
+	// came from (element_size); the program made the description from the same declaration. With idxen and offen both,
+	// the element number is in vaddr and the offset in the register after it.
 	Value *byte = add(base, soff);
 	if (inst_offset)
 		byte = add(byte, c32(inst_offset));
-	if (offen)
+	if (idxen)
+	{
+		const uint32_t stride = facts[first_reg].stride;
+		if (!stride || (stride & 3))
+		{
+			char why[160];
+			snprintf(why, sizeof(why),
+			         "a buffer access by element number whose element size the shader's table does not give in whole "
+			         "words (%u)", unsigned(stride));
+			return refuse_at(ins, why);
+		}
+		byte = add(byte, mul(rv(vaddr), c32(stride)));
+		if (offen)
+			byte = add(byte, rv(vaddr + 1));
+	}
+	else if (offen)
 		byte = add(byte, rv(vaddr));
 	const bool constants = cls == DXIL::ResourceType::CBV;
 	auto load_words = [&](Value *at, unsigned n, Value **out) {
