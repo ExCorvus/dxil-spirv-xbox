@@ -1717,6 +1717,31 @@ int Door::lane_category() const
 	return lane_level ? 4 : 0;
 }
 
+// The lane form of the vendor (ExCorvus, 2026-12-01: "it works in 2 lane forms because the nvidia implementation is
+// already in the game. woven in by the devs"; "if the laneforms aren't adaptabley we have to introduce a switch between
+// amd and nvidia, on the console that happens by default"). AMD's is 64 lanes, NVIDIA's 32. The default is AMD; the file
+// %LOCALAPPDATA%\whiwhi\lanes-nvidia switches to NVIDIA. Looked at once.
+static unsigned vendor_lanes()
+{
+	static const unsigned lanes = [] {
+		const char *base = getenv("LOCALAPPDATA");
+		bool nvidia = false;
+		if (base)
+		{
+			const std::string file = std::string(base) + "\\whiwhi\\lanes-nvidia";
+			if (FILE *f = fopen(file.c_str(), "rb"))
+			{
+				nvidia = true;
+				fclose(f);
+			}
+		}
+		LOGE("xbox door: the vendor's lane form: %s (%u lanes)%s\n", nvidia ? "NVIDIA" : "AMD", nvidia ? 32u : 64u,
+		     nvidia ? " - the file lanes-nvidia is there" : " - the default; the file lanes-nvidia switches to NVIDIA");
+		return nvidia ? 32u : 64u;
+	}();
+	return lanes;
+}
+
 bool Door::decide_wave()
 {
 	unsigned w32 = 0, w64 = 0;
@@ -1724,20 +1749,18 @@ bool Door::decide_wave()
 	wave_evidence(&w32, &w64, &lane_level);
 	char counts[64];
 	snprintf(counts, sizeof(counts), "32-lane forms %u, 64-lane forms %u", w32, w64);
+	const bool declared = in.wave_lanes_min == in.wave_lanes_max && (in.wave_lanes_min == 32 || in.wave_lanes_min == 64);
 	if (w32 && w64)
-		return refuse("the program uses both 32-lane and 64-lane forms of its lane masks", counts);
-	if (w64)
+		// Both vendors' forms are woven in: the one the shader declares, else the vendor's (the switch).
+		wave = declared ? in.wave_lanes_min : vendor_lanes();
+	else if (w64)
 		wave = 64;
 	else if (w32)
 		wave = 32;
-	else if (in.wave_lanes_min == in.wave_lanes_max && (in.wave_lanes_min == 32 || in.wave_lanes_min == 64))
+	else if (declared)
 		wave = in.wave_lanes_min;
 	else if (lane_level)
-	{
-		char lanes[64];
-		snprintf(lanes, sizeof(lanes), "'PSV0' declares %u to %u lanes", in.wave_lanes_min, in.wave_lanes_max);
-		return refuse("the program works lane by lane, and nothing says whether its wave has 32 or 64 lanes", lanes);
-	}
+		wave = vendor_lanes();
 	else
 		wave = 0;
 	if (wave && in.wave_lanes_min && in.wave_lanes_max && (wave < in.wave_lanes_min || wave > in.wave_lanes_max))
