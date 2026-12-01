@@ -65,6 +65,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -391,6 +392,21 @@ private:
 	bool check_inputs();
 	bool named_by_table(unsigned reg) const;
 	bool given_at_start(unsigned reg) const;
+
+	// Loops the program can enter at more than one place (find_front_doors). Nodes are the blocks (0 to the count of
+	// blocks - 1), then the front doors in the order they are made; the program's start is node -1.
+	struct FrontDoor
+	{
+		std::vector<int> ways;     // the nodes the loop is entered at; the way taken is noted as its index
+		AllocaInst *which = nullptr;
+		BasicBlock *bb = nullptr;
+	};
+	std::vector<FrontDoor> front_doors;
+	std::map<std::pair<int, int>, std::pair<int, int>> through_door;  // (from, to) -> (front door, way)
+	bool find_front_doors();
+	void front_doors_in(const std::vector<int> &nodes, std::vector<std::vector<int>> &succ, int depth);
+	BasicBlock *edge_target(int from, int to);
+	void emit_front_doors();
 	Facts entry_facts() const;
 	void transfer(const MInst &ins, Facts &f) const;
 	bool run_facts();
@@ -2002,6 +2018,190 @@ bool Door::check_inputs()
 	return true;
 }
 
+// ------------------------------------------------------------------------------------------------- front doors
+
+// Loops the program can enter at more than one place. The structurizer that turns the door's blocks into SPIR-V's
+// structured loops expects every loop to have one way in, as every loop of a program compiled from HLSL has; the
+// Windows console chip's code can also jump into the middle of a loop (found 2026-12-01: such a loop made the
+// structurizer fail in ExCorvus's start of 02:22, at the same place as the door's test "door_shape_jump_into_loop";
+// ExCorvus: "hunt the tetromino"). Each such loop gets one front door: every way into the loop, from outside it and
+// from inside it, passes through one block of its own after noting which way it came, and the front door goes on
+// there. The loop is then entered at one place, its front door; the blocks, their order of work and the values in the
+// registers stay the program's. The loops inside a loop are looked at again, inside it (ExCorvus: "filter it by
+// layers").
+bool Door::find_front_doors()
+{
+	std::vector<std::vector<int>> succ(blocks.size());
+	std::vector<int> nodes;
+	for (size_t b = 0; b < blocks.size(); b++)
+	{
+		if (!blocks[b].facts_known)
+			continue;
+		nodes.push_back(int(b));
+		for (int s : blocks[b].succ)
+			if (blocks[s].facts_known)
+				succ[b].push_back(s);
+	}
+	front_doors_in(nodes, succ, 0);
+	return true;
+}
+
+void Door::front_doors_in(const std::vector<int> &nodes, std::vector<std::vector<int>> &succ, int depth)
+{
+	if (depth > 64 || nodes.empty())
+		return;
+	// The region's strongly connected parts (Tarjan): each part with a way back into itself is a loop.
+	const int total = int(succ.size());
+	std::vector<char> in_region(total, 0);
+	for (int n : nodes)
+		in_region[n] = 1;
+	std::vector<int> index(total, -1), low(total, 0), stack;
+	std::vector<char> on_stack(total, 0);
+	std::vector<std::vector<int>> parts;
+	int counter = 0;
+	std::function<void(int)> visit = [&](int v) {
+		index[v] = low[v] = counter++;
+		stack.push_back(v);
+		on_stack[v] = 1;
+		for (int w : succ[v])
+		{
+			if (w < 0 || w >= total || !in_region[w])
+				continue;
+			if (index[w] < 0)
+			{
+				visit(w);
+				low[v] = std::min(low[v], low[w]);
+			}
+			else if (on_stack[w])
+				low[v] = std::min(low[v], index[w]);
+		}
+		if (low[v] == index[v])
+		{
+			std::vector<int> part;
+			int w;
+			do
+			{
+				w = stack.back();
+				stack.pop_back();
+				on_stack[w] = 0;
+				part.push_back(w);
+			} while (w != v);
+			parts.push_back(std::move(part));
+		}
+	};
+	for (int n : nodes)
+		if (index[n] < 0)
+			visit(n);
+
+	for (auto &part : parts)
+	{
+		const int first = part[0];
+		const bool loop = part.size() > 1 || std::find(succ[first].begin(), succ[first].end(), first) != succ[first].end();
+		if (!loop)
+			continue;
+		const int now = int(succ.size());
+		std::vector<char> in_part(now, 0);
+		for (int n : part)
+			in_part[n] = 1;
+		// Its ways in: the nodes of it with a way to them from a node outside it, and block 0 for the program's start.
+		std::vector<int> ways;
+		for (int u = 0; u < now; u++)
+		{
+			if (in_part[u])
+				continue;
+			for (int w : succ[u])
+				if (w >= 0 && w < now && in_part[w] && std::find(ways.begin(), ways.end(), w) == ways.end())
+					ways.push_back(w);
+		}
+		if (in_part[0] && std::find(ways.begin(), ways.end(), 0) == ways.end())
+			ways.push_back(0);
+		std::sort(ways.begin(), ways.end());
+		if (ways.size() <= 1)
+		{
+			// One way in: the loop's head. The loops inside it are those that do not pass through the head.
+			const int head = ways.empty() ? first : ways[0];
+			std::vector<int> inner;
+			for (int n : part)
+				if (n != head)
+					inner.push_back(n);
+			front_doors_in(inner, succ, depth + 1);
+			continue;
+		}
+		// More than one way in: a front door. Every way into one of the ways in, from anywhere, goes through it.
+		const int d = int(front_doors.size());
+		const int door = now;
+		FrontDoor fd;
+		fd.ways = ways;
+		front_doors.push_back(fd);
+		for (int u = 0; u < now; u++)
+			for (int &w : succ[u])
+			{
+				const auto it = std::find(ways.begin(), ways.end(), w);
+				if (it == ways.end())
+					continue;
+				through_door[{ u, w }] = { d, int(it - ways.begin()) };
+				w = door;
+			}
+		const auto start = std::find(ways.begin(), ways.end(), 0);
+		if (start != ways.end())
+			through_door[{ -1, 0 }] = { d, int(start - ways.begin()) };
+		succ.push_back(ways);
+		// Inside it: every way back to a way in now passes through the front door, which is not in the part.
+		front_doors_in(part, succ, depth + 1);
+	}
+}
+
+// The block a branch from `from` to `to` goes to: the block itself, or, when that way passes through a front door, a
+// block of its own that notes which way it is and goes to the front door.
+BasicBlock *Door::edge_target(int from, int to)
+{
+	const auto it = through_door.find({ from, to });
+	if (it == through_door.end())
+		return to < int(blocks.size()) ? blocks[to].bb : front_doors[to - int(blocks.size())].bb;
+	auto &fd = front_doors[it->second.first];
+	auto *way = ctx.construct<BasicBlock>(ctx);
+	all_bbs.push_back(way);
+	BasicBlock *was = cur;
+	cur = way;
+	emit(ctx.construct<StoreInst>(fd.which, c32(uint32_t(it->second.second))));
+	cur->add_successor(fd.bb);
+	emit(ctx.construct<BranchInst>(fd.bb));
+	cur = was;
+	return way;
+}
+
+// Each front door: the way noted, and on to it.
+void Door::emit_front_doors()
+{
+	const int count = int(blocks.size());
+	for (size_t d = 0; d < front_doors.size(); d++)
+	{
+		auto &fd = front_doors[d];
+		cur = fd.bb;
+		active_cache = nullptr;
+		Value *which = emit(ctx.construct<LoadInst>(t_i32(), fd.which));
+		const int node = count + int(d);
+		for (size_t i = 0; i + 1 < fd.ways.size(); i++)
+		{
+			BasicBlock *there = edge_target(node, fd.ways[i]);
+			BasicBlock *rest = nullptr;
+			if (i + 2 < fd.ways.size())
+			{
+				rest = ctx.construct<BasicBlock>(ctx);
+				all_bbs.push_back(rest);
+			}
+			else
+				rest = edge_target(node, fd.ways[i + 1]);
+			Value *is = icmp(Instruction::ICMP_EQ, which, c32(uint32_t(i)));
+			cur->add_successor(there);
+			cur->add_successor(rest);
+			emit(ctx.construct<BranchInst>(there, rest, is));
+			if (i + 2 < fd.ways.size())
+				cur = rest;
+		}
+	}
+}
+
 // A register the program is given at its start: named by the module's first table, filled by the hardware (the
 // group's number, its wave count and place, the scratch offset), or one of the special registers past the ordinary
 // ones (EXEC and the rest), which keep their own handling.
@@ -2272,6 +2472,11 @@ bool Door::emit_prologue()
 	scc = make();
 	for (unsigned v = 0; v <= max_vgpr && v < 256; v++)
 		vreg[v] = make();
+	for (auto &fd : front_doors)
+	{
+		fd.which = make();
+		emit(ctx.construct<StoreInst>(fd.which, c32(0)));
+	}
 
 	if (uses_lds)
 	{
@@ -2360,23 +2565,20 @@ bool Door::emit_block(Block &b)
 		emit(ctx.construct<ReturnInst>(nullptr));
 		return true;
 	}
+	// The ways out, through a front door where they lead into a loop the program can enter at more than one place.
+	const int node = int(&b - blocks.data());
 	if (is_branch(last))
 	{
-		BasicBlock *target = blocks[b.succ[0]].bb;
-		if (last.opcode == 2)
+		if (last.opcode == 2 || b.succ[1] == b.succ[0])
 		{
+			// An unconditional branch, or a branch to the very next instruction: both ways lead to the same place.
+			BasicBlock *target = edge_target(node, b.succ[0]);
 			cur->add_successor(target);
 			emit(ctx.construct<BranchInst>(target));
 			return true;
 		}
-		BasicBlock *next = blocks[b.succ[1]].bb;
-		if (next == target)
-		{
-			// A branch to the very next instruction: both ways lead to the same place.
-			cur->add_successor(target);
-			emit(ctx.construct<BranchInst>(target));
-			return true;
-		}
+		BasicBlock *target = edge_target(node, b.succ[0]);
+		BasicBlock *next = edge_target(node, b.succ[1]);
 		Value *cond = nullptr;
 		switch (last.opcode)
 		{
@@ -2404,7 +2606,7 @@ bool Door::emit_block(Block &b)
 		emit(ctx.construct<BranchInst>(target, next, cond));
 		return true;
 	}
-	BasicBlock *next = blocks[b.succ[0]].bb;
+	BasicBlock *next = edge_target(node, b.succ[0]);
 	cur->add_successor(next);
 	emit(ctx.construct<BranchInst>(next));
 	return true;
@@ -5402,8 +5604,11 @@ bool Door::translate()
 	}
 	if (!run_facts())
 		return false;
+	if (!find_front_doors())
+		return false;
 
-	// The function: the entry block with the registers, then the program's own blocks that can be reached.
+	// The function: the entry block with the registers, then the program's own blocks that can be reached, then the
+	// front doors of the loops it can enter at more than one place.
 	auto *ft = ctx.construct<FunctionType>(ctx, t_void(), Vector<Type *>{});
 	func = ctx.construct<Function>(ft, ++tween, mod);
 	mod.add_value_name(tween, "main");
@@ -5417,14 +5622,21 @@ bool Door::translate()
 		}
 	if (!blocks[0].bb)
 		return refuse("the program's first block cannot be reached");
+	for (auto &fd : front_doors)
+	{
+		fd.bb = ctx.construct<BasicBlock>(ctx);
+		all_bbs.push_back(fd.bb);
+	}
 
 	if (!emit_prologue())
 		return false;
-	cur->add_successor(blocks[0].bb);
-	emit(ctx.construct<BranchInst>(blocks[0].bb));
+	BasicBlock *first = edge_target(-1, 0);
+	cur->add_successor(first);
+	emit(ctx.construct<BranchInst>(first));
 	for (auto &b : blocks)
 		if (b.bb && !emit_block(b))
 			return false;
+	emit_front_doors();
 	if (!emit_metadata())
 		return false;
 	func->set_basic_blocks(std::move(all_bbs));

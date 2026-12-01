@@ -489,6 +489,172 @@ int main(int argc, char **argv)
 		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
 	};
 
+	// The shapes of the loops the program's lighting shaders are full of (FINDINGS 2026-12-01, "the door's layers": the
+	// structurizer met one it could not place). Each should be made.
+	// A loop that runs lane by lane: one lane's value, the lanes that share it, the work, those lanes left out, again
+	// while lanes are left.
+	Shader shape_lane_loop = {
+		"door_shape_lane_loop",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF4080201u, 0xFA000000u,  // s_load_dwordx4 s[8:11], s[2:3], 0x0
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0x34020082u,               // v_lshlrev_b32 v1, 2, v0
+			0x7E040280u,               // v_mov_b32 v2, 0
+			0xBE86037Eu,               // s_mov_b32 s6, exec_lo
+			0x7E080500u,               // LOOP: v_readfirstlane_b32 s4, v0
+			0x7D840004u,               // v_cmp_eq_u32 vcc_lo, s4, v0
+			0xBE853C6Au,               // s_and_saveexec_b32 s5, vcc_lo
+			0x4A040404u,               // v_add_nc_u32 v2, s4, v2
+			0xE0701000u, 0x80020201u,  // buffer_store_dword v2, v1, s[8:11], 0 offen
+			0x897E057Eu,               // s_xor_b32 exec_lo, exec_lo, s5
+			0xBF89FFF8u,               // s_cbranch_execnz LOOP
+			0xBEFE0306u,               // s_mov_b32 exec_lo, s6
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// A loop with an end of the program inside it.
+	Shader shape_end_in_loop = {
+		"door_shape_end_in_loop",
+		{
+			0xBE840380u,  // s_mov_b32 s4, 0
+			0x80048104u,  // LOOP: s_add_u32 s4, s4, 1
+			0xBF068504u,  // s_cmp_eq_u32 s4, 5
+			0xBF840001u,  // s_cbranch_scc0 1 (over the end)
+			0xBF810000u,  // s_endpgm
+			0xBF0A8804u,  // s_cmp_lt_u32 s4, 8
+			0xBF85FFFAu,  // s_cbranch_scc1 LOOP
+			0x4A020004u,  // v_add_nc_u32 v1, s4, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// A loop whose work is skipped when no lane needs it, the skip going to the loop's own latch.
+	Shader shape_skip_to_latch = {
+		"door_shape_skip_to_latch",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF4080201u, 0xFA000000u,  // s_load_dwordx4 s[8:11], s[2:3], 0x0
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0x34020082u,               // v_lshlrev_b32 v1, 2, v0
+			0x7E040280u,               // v_mov_b32 v2, 0
+			0xBE840380u,               // s_mov_b32 s4, 0
+			0x7D880004u,               // LOOP: v_cmp_gt_u32 vcc_lo, s4, v0
+			0xBE853C6Au,               // s_and_saveexec_b32 s5, vcc_lo
+			0xBF880003u,               // s_cbranch_execz 3 (to LATCH)
+			0x4A040404u,               // v_add_nc_u32 v2, s4, v2
+			0xE0701000u, 0x80020201u,  // buffer_store_dword v2, v1, s[8:11], 0 offen
+			0x887E057Eu,               // LATCH: s_or_b32 exec_lo, exec_lo, s5
+			0x80048104u,               // s_add_u32 s4, s4, 1
+			0xBF0A8804u,               // s_cmp_lt_u32 s4, 8
+			0xBF85FFF6u,               // s_cbranch_scc1 LOOP
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// A loop left in its middle when no lane is left.
+	Shader shape_break_when_no_lanes = {
+		"door_shape_break_when_no_lanes",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF4080201u, 0xFA000000u,  // s_load_dwordx4 s[8:11], s[2:3], 0x0
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0x34020082u,               // v_lshlrev_b32 v1, 2, v0
+			0x7E040280u,               // v_mov_b32 v2, 0
+			0xBE840380u,               // s_mov_b32 s4, 0
+			0x7D880004u,               // LOOP: v_cmp_gt_u32 vcc_lo, s4, v0
+			0x877E6A7Eu,               // s_and_b32 exec_lo, exec_lo, vcc_lo
+			0xBF880007u,               // s_cbranch_execz 7 (to AFTER)
+			0x4A040404u,               // v_add_nc_u32 v2, s4, v2
+			0xE0701000u, 0x80020201u,  // buffer_store_dword v2, v1, s[8:11], 0 offen
+			0x80048104u,               // s_add_u32 s4, s4, 1
+			0xBF0A8804u,               // s_cmp_lt_u32 s4, 8
+			0xBF85FFF7u,               // s_cbranch_scc1 LOOP
+			0x4A040404u,               // v_add_nc_u32 v2, s4, v2
+			0xBF810000u,               // AFTER: s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// An inner loop that jumps straight back to the start of the outer loop.
+	Shader shape_inner_to_outer = {
+		"door_shape_inner_to_outer",
+		{
+			0xBE840380u,  // s_mov_b32 s4, 0
+			0xBE870380u,  // OUTER: s_mov_b32 s7, 0
+			0x7D880007u,  // INNER: v_cmp_gt_u32 vcc_lo, s7, v0
+			0xBF86FFFDu,  // s_cbranch_vccz OUTER
+			0x80078107u,  // s_add_u32 s7, s7, 1
+			0xBF0A8407u,  // s_cmp_lt_u32 s7, 4
+			0xBF85FFFBu,  // s_cbranch_scc1 INNER
+			0x80048104u,  // s_add_u32 s4, s4, 1
+			0xBF0A8804u,  // s_cmp_lt_u32 s4, 8
+			0xBF85FFF7u,  // s_cbranch_scc1 OUTER
+			0x4A020004u,  // v_add_nc_u32 v1, s4, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// A loop with two ways back to its start, the second from inside a fork.
+	Shader shape_two_ways_back = {
+		"door_shape_two_ways_back",
+		{
+			0xBE840380u,  // s_mov_b32 s4, 0
+			0x80048104u,  // LOOP: s_add_u32 s4, s4, 1
+			0x7D880004u,  // v_cmp_gt_u32 vcc_lo, s4, v0
+			0xBF870002u,  // s_cbranch_vccnz 2 (to B)
+			0xBF0A8804u,  // s_cmp_lt_u32 s4, 8
+			0xBF85FFFBu,  // s_cbranch_scc1 LOOP
+			0xBF0A8C04u,  // B: s_cmp_lt_u32 s4, 12
+			0xBF85FFF9u,  // s_cbranch_scc1 LOOP
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// A jump into the middle of a loop from before it: a loop with two ways in.
+	Shader shape_jump_into_loop = {
+		"door_shape_jump_into_loop",
+		{
+			0xBE840380u,  // s_mov_b32 s4, 0
+			0x7D880004u,  // v_cmp_gt_u32 vcc_lo, s4, v0
+			0xBF870001u,  // s_cbranch_vccnz 1 (to BODY)
+			0x80048104u,  // HEAD: s_add_u32 s4, s4, 1
+			0x80048204u,  // BODY: s_add_u32 s4, s4, 2
+			0xBF0A8804u,  // s_cmp_lt_u32 s4, 8
+			0xBF85FFFCu,  // s_cbranch_scc1 HEAD
+			0x4A020004u,  // v_add_nc_u32 v1, s4, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// A loop with two ways in, inside another loop.
+	Shader shape_jump_into_inner_loop = {
+		"door_shape_jump_into_inner_loop",
+		{
+			0xBE840380u,  // s_mov_b32 s4, 0
+			0xBE870380u,  // OUTER: s_mov_b32 s7, 0
+			0x7D880004u,  // v_cmp_gt_u32 vcc_lo, s4, v0
+			0xBF870001u,  // s_cbranch_vccnz 1 (to IBODY)
+			0x80078107u,  // IHEAD: s_add_u32 s7, s7, 1
+			0x80078207u,  // IBODY: s_add_u32 s7, s7, 2
+			0xBF0A8807u,  // s_cmp_lt_u32 s7, 8
+			0xBF85FFFCu,  // s_cbranch_scc1 IHEAD
+			0x80048104u,  // s_add_u32 s4, s4, 1
+			0xBF0A8404u,  // s_cmp_lt_u32 s4, 4
+			0xBF85FFF6u,  // s_cbranch_scc1 OUTER
+			0x4A020004u,  // v_add_nc_u32 v1, s4, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
 	// Reads s0, a user register its table does not name, before anything writes it: refused.
 	Shader unnamed_user = {
 		"door_refused_unnamed_user_register",
@@ -519,11 +685,39 @@ int main(int argc, char **argv)
 		table_s2, buffer_uav, { 64, 1, 1 }, 64, kUser4, 0, false, false,
 	};
 
+	// door_test <folder> [parts of names, separated by commas]: only the shaders whose name holds one of those parts.
+	std::vector<std::string> only;
+	if (argc > 2)
+	{
+		std::string list = argv[2];
+		for (size_t at = 0; at <= list.size();)
+		{
+			const size_t comma = list.find(',', at);
+			const size_t end = comma == std::string::npos ? list.size() : comma;
+			if (end > at)
+				only.push_back(list.substr(at, end - at));
+			at = end + 1;
+		}
+	}
+	const auto wanted = [&](const char *name) {
+		if (only.empty())
+			return true;
+		for (auto &part : only)
+			if (std::string(name).find(part) != std::string::npos)
+				return true;
+		return false;
+	};
 	int failures = 0;
 	for (const Shader *s : { &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
-	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &unnamed_user, &mismatch,
-	                         &refused })
+	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
+	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
+	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,
+	                         &shape_jump_into_inner_loop, &unnamed_user, &mismatch, &refused })
+	{
+		if (!wanted(s->name))
+			continue;
 		failures += run(*s, folder) ? 0 : 1;
+	}
 	std::printf("%s\n", failures ? "door test: FAILED" : "door test: all as expected");
 	return failures ? 1 : 0;
 }
