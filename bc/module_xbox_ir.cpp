@@ -262,6 +262,7 @@ struct Block
 	bool facts_known = false;
 	std::array<bool, 128> written_in{};  // scalar registers written on every path to here
 	bool written_known = false;
+	std::array<bool, 128> may_out{};  // scalar registers written on some path from the start to the end of this block
 };
 
 struct RangeKey
@@ -376,6 +377,9 @@ private:
 	unsigned thread_id_vgprs = 1;
 	std::array<bool, 128> input_s{};
 	std::array<bool, 256> input_v{};
+	// Scalar registers read where no path from the start has written them: what the program really expects at its
+	// start (find_inputs). A register in input_s but not here is written on some ways to the read and not on others.
+	std::array<bool, 128> strong_s{};
 
 	bool build_blocks();
 	void wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level, std::string *which = nullptr) const;
@@ -386,6 +390,7 @@ private:
 	bool read_setup_words();
 	bool check_inputs();
 	bool named_by_table(unsigned reg) const;
+	bool given_at_start(unsigned reg) const;
 	Facts entry_facts() const;
 	void transfer(const MInst &ins, Facts &f) const;
 	bool run_facts();
@@ -1777,8 +1782,46 @@ bool Door::find_inputs()
 			}
 		}
 	}
+	// The scalar registers written on SOME path to each block's end. ExCorvus, 2026-12-01: "it needs to 'filter' it
+	// by 'layers'". Each way through the code is such a layer: a register read where no layer has written it holds
+	// what the program was given at its start (strong_s); one written in some layers and not in others is no value
+	// the program expects at its start - its compiler leaves no read of a value it never set on a way that runs (for
+	// example two divergent regions under the same lanes, the second skipped exactly when the first was), so on the
+	// other ways it is never really used, and it starts at zero there, as every register does.
+	for (auto &b : blocks)
+		b.may_out.fill(false);
+	std::vector<std::array<bool, 128>> may_in(blocks.size());
+	changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (size_t bi = 0; bi < blocks.size(); bi++)
+		{
+			auto &b = blocks[bi];
+			std::array<bool, 128> w{};
+			for (int p : b.pred)
+				for (int r = 0; r < 128; r++)
+					w[r] = w[r] || blocks[p].may_out[r];
+			may_in[bi] = w;
+			for (size_t i = b.first; i <= b.last; i++)
+			{
+				std::array<bool, 128> rs{}, ws{};
+				std::array<bool, 256> rv{}, wvv{};
+				register_use(code()[i], rs, ws, rv, wvv);
+				for (int r = 0; r < 128; r++)
+					if (ws[r])
+						w[r] = true;
+			}
+			if (w != b.may_out)
+			{
+				b.may_out = w;
+				changed = true;
+			}
+		}
+	}
 	input_s.fill(false);
 	input_v.fill(false);
+	strong_s.fill(false);
 	std::vector<std::array<bool, 256>> vout(blocks.size());
 	// The vector side, the same way.
 	for (auto &o : vout)
@@ -1826,6 +1869,7 @@ bool Door::find_inputs()
 	{
 		auto &b = blocks[bi];
 		std::array<bool, 128> w = b.written_in;
+		std::array<bool, 128> may = may_in[bi];
 		std::array<bool, 256> wv = vin[bi];
 		for (size_t i = b.first; i <= b.last; i++)
 		{
@@ -1833,14 +1877,18 @@ bool Door::find_inputs()
 			std::array<bool, 256> rv{}, wvv{};
 			register_use(code()[i], rs, ws, rv, wvv);
 			for (int r = 0; r < 128; r++)
+			{
 				if (rs[r] && !w[r])
 					input_s[r] = true;
+				if (rs[r] && !may[r])
+					strong_s[r] = true;
+			}
 			for (int r = 0; r < 256; r++)
 				if (rv[r] && !wv[r])
 					input_v[r] = true;
 			for (int r = 0; r < 128; r++)
 				if (ws[r])
-					w[r] = true;
+					w[r] = may[r] = true;
 			for (int r = 0; r < 256; r++)
 				if (wvv[r])
 					wv[r] = true;
@@ -1932,6 +1980,10 @@ bool Door::check_inputs()
 		}
 		if (int(r) == scratch_reg)
 			return refuse("the program reads its scratch offset (it keeps registers in memory)");
+		// Written on some ways to the read and not on others: not a value the program expects at its start
+		// (find_inputs, the layers); it starts at zero.
+		if (!strong_s[r])
+			continue;
 		std::string &list = r < user_sgprs ? unnamed_user : other;
 		list += list.empty() ? "s" : " s";
 		list += std::to_string(r);
@@ -1948,6 +2000,15 @@ bool Door::check_inputs()
 	if (uses_lds && !lds_bytes)
 		return refuse("the program uses the memory its group shares, which its setup words do not reserve");
 	return true;
+}
+
+// A register the program is given at its start: named by the module's first table, filled by the hardware (the
+// group's number, its wave count and place, the scratch offset), or one of the special registers past the ordinary
+// ones (EXEC and the rest), which keep their own handling.
+bool Door::given_at_start(unsigned reg) const
+{
+	return reg > kLastSgpr || named_by_table(reg) || int(reg) == tgid_reg[0] || int(reg) == tgid_reg[1] ||
+	       int(reg) == tgid_reg[2] || int(reg) == tg_size_reg || int(reg) == scratch_reg;
 }
 
 Facts Door::entry_facts() const
@@ -2132,33 +2193,44 @@ bool Door::run_facts()
 			auto &b = blocks[bi];
 			Facts in_f;
 			bool known = false;
+			// Which registers some way has brought a fact for. A register the program is not given at its start
+			// takes nothing from a way on which it was never written (the layers, find_inputs): there it is never
+			// really used, so it does not make the register differ between the ways.
+			std::array<bool, 128> have{};
 			if (bi == 0)
 			{
 				in_f = entry_facts();
 				known = true;
+				for (unsigned r = 0; r < 128; r++)
+					have[r] = given_at_start(r);
 			}
 			for (int p : b.pred)
 			{
 				if (!out_known[p])
 					continue;
-				if (!known)
+				known = true;
+				for (unsigned r = 0; r < 128; r++)
 				{
-					in_f = out[p];
-					known = true;
-				}
-				else
-				{
-					for (int r = 0; r < 128; r++)
-						if (in_f[r] != out[p][r])
-						{
-							Fact c;
-							c.kind = FactKind::Conflict;
-							in_f[r] = c;
-						}
+					if (!given_at_start(r) && !blocks[p].may_out[r])
+						continue;
+					if (!have[r])
+					{
+						in_f[r] = out[p][r];
+						have[r] = true;
+					}
+					else if (in_f[r] != out[p][r])
+					{
+						Fact c;
+						c.kind = FactKind::Conflict;
+						in_f[r] = c;
+					}
 				}
 			}
 			if (!known)
 				continue;
+			for (unsigned r = 0; r < 128; r++)
+				if (!have[r])
+					in_f[r] = Fact{};
 			b.in_facts = in_f;
 			b.facts_known = true;
 			Facts f = in_f;

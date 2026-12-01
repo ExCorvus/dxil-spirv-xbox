@@ -453,7 +453,43 @@ int main(int argc, char **argv)
 		table_s2, buffer_uav, { 128, 1, 1 }, 0, kUser4 | kTgidX | kTgSize, 0, false, true,
 	};
 
-	// Reads s0, a user register its table does not name: refused.
+	// s0 written in one layer only (inside a region the lanes may skip) and read after the layers meet: no value the
+	// program expects at its start; made.
+	Shader written_in_one_layer = {
+		"door_wave32_written_in_one_layer",
+		{
+			0x7D88008Fu,  // v_cmp_gt_u32 vcc_lo, 15, v0
+			0xBE8C3C6Au,  // s_and_saveexec_b32 s12, vcc_lo
+			0xBF880001u,  // s_cbranch_execz 1 (over the s_mov)
+			0xBE800385u,  // s_mov_b32 s0, 5
+			0x887E0C7Eu,  // s_or_b32 exec_lo, exec_lo, s12
+			0x4A020000u,  // v_add_nc_u32 v1, s0, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// A buffer's descriptor loaded in one layer only and used after the layers meet: the way that skipped the load
+	// does not make the descriptor differ; made.
+	Shader descriptor_in_one_layer = {
+		"door_wave32_descriptor_in_one_layer",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0x34020082u,               // v_lshlrev_b32 v1, 2, v0
+			0x7E040300u,               // v_mov_b32 v2, v0
+			0x7D88008Fu,               // v_cmp_gt_u32 vcc_lo, 15, v0
+			0xBE8C3C6Au,               // s_and_saveexec_b32 s12, vcc_lo
+			0xBF880002u,               // s_cbranch_execz 2 (over the load)
+			0xF4080201u, 0xFA000000u,  // s_load_dwordx4 s[8:11], s[2:3], 0x0
+			0x887E0C7Eu,               // s_or_b32 exec_lo, exec_lo, s12
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xE0701000u, 0x80020201u,  // buffer_store_dword v2, v1, s[8:11], 0 offen
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
+	// Reads s0, a user register its table does not name, before anything writes it: refused.
 	Shader unnamed_user = {
 		"door_refused_unnamed_user_register",
 		{
@@ -485,7 +521,8 @@ int main(int argc, char **argv)
 
 	int failures = 0;
 	for (const Shader *s : { &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
-	                         &wave_place, &unnamed_user, &mismatch, &refused })
+	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &unnamed_user, &mismatch,
+	                         &refused })
 		failures += run(*s, folder) ? 0 : 1;
 	std::printf("%s\n", failures ? "door test: FAILED" : "door test: all as expected");
 	return failures ? 1 : 0;
