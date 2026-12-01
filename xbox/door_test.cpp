@@ -377,6 +377,44 @@ int main(int argc, char **argv)
 		kUser4 | kTwoThreadNumbers, 0, false, true,
 	};
 
+	// As above with 16-bit addresses and data (a16, d16): the place (x, y) packed into one register, the four values
+	// read and written two to a register as halves.
+	Shader images_16bit = {
+		"door_wave32_images_16bit",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF40C0201u, 0xFA000000u,  // s_load_dwordx8 s[8:15], s[2:3], 0x0
+			0xF40C0401u, 0xFA000020u,  // s_load_dwordx8 s[16:23], s[2:3], 0x20
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0x34040290u,               // v_lshlrev_b32 v2, 16, v1
+			0x38040500u,               // v_or_b32 v2, v0, v2
+			0xF0001F08u, 0xC0020402u,  // image_load v[4:5], v2, s[8:15] dmask:0xf dim:2D unorm a16 d16
+			0xF0201F08u, 0xC0040402u,  // image_store v[4:5], v2, s[16:23] dmask:0xf dim:2D unorm a16 d16
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2, { { 0x0300, 0, 0, 0, 0x0208 }, { 0x0303, 8, 1, 0, 0x0208 } }, { 8, 8, 1 }, 32,
+		kUser4 | kTwoThreadNumbers, 0, false, true,
+	};
+
+	// A store into a three-dimensional picture with 16-bit addresses and data, like a volume filled slice by slice:
+	// (x, y) in one register, z (the group's number) in the next, four halves in two registers.
+	Shader volume_16bit = {
+		"door_wave64_volume_16bit",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF40C0401u, 0xFA000020u,  // s_load_dwordx8 s[16:23], s[2:3], 0x20
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0x34040290u,               // v_lshlrev_b32 v2, 16, v1
+			0x38040500u,               // v_or_b32 v2, v0, v2
+			0x7E060204u,               // v_mov_b32 v3, s4
+			0x7E0802FFu, 0x3C003800u,  // v_mov_b32 v4, 0x3c003800 (0.5 and 1.0 as halves)
+			0x7E0A02FFu, 0x3C000000u,  // v_mov_b32 v5, 0x3c000000 (0.0 and 1.0 as halves)
+			0xF0201F10u, 0xC0040402u,  // image_store v[4:5], v[2:3], s[16:23] dmask:0xf dim:3D unorm a16 d16
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2, { { 0x0303, 8, 1, 0, 0x0208 } }, { 8, 8, 1 }, 64, kUser4 | kTgidX | kTwoThreadNumbers, 0, false, true,
+	};
+
 	// Made for 32 lanes, keeping a value in vcc_hi (free there) and saving EXEC in its 32-lane form: the door must take
 	// it as a 32-lane program, not as one using both forms.
 	Shader wave32_vcc_hi = {
@@ -446,8 +484,8 @@ int main(int argc, char **argv)
 	};
 
 	int failures = 0;
-	for (const Shader *s : { &lanes_and_memory, &images, &wave32_vcc_hi, &group_number, &wave_place, &unnamed_user,
-	                         &mismatch, &refused })
+	for (const Shader *s : { &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	                         &wave_place, &unnamed_user, &mismatch, &refused })
 		failures += run(*s, folder) ? 0 : 1;
 	std::printf("%s\n", failures ? "door test: FAILED" : "door test: all as expected");
 	return failures ? 1 : 0;

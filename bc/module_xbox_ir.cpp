@@ -1148,44 +1148,92 @@ static bool mimg_takes_sampler(unsigned op)
 	return (op >= 0x20 && op <= 0x6f) || (op >= 0xa0 && op <= 0xef && op != 0xe6 && op != 0xe7);
 }
 
-// How many address registers an image instruction reads, in the hardware's order: [offset][bias][z-compare]
-// [derivatives][place][level or clamp]. 0 for an instruction the door does not read (refused at emission).
-static unsigned mimg_address_count(const MInst &ins)
+// The address values of an image instruction in the hardware's order, [offset][bias][z-compare][derivatives][place]
+// [level, clamp or sample], and the address register and half each one lies in. With 16-bit addresses (a16) every
+// value except the offset and the z-compare is 16 bits wide, and two share a register: each derivative's values are
+// packed together, the place is packed together with what follows it, and each group is padded to whole registers
+// (AMD's RDNA2 instruction set, image instructions, "A16"; LLVM's AMDGPU backend, packImage16bitOpsToDwords). The
+// bias takes a register of its own either way.
+struct ImageAddress
+{
+	unsigned word;  // which address register: 0 the first (vaddr), then in order
+	int half;       // with a16: 0 the low half, 1 the high half; -1 the whole register
+};
+
+static bool mimg_address_layout(const MInst &ins, std::vector<ImageAddress> &out)
 {
 	const unsigned op = ins.opcode, dim = ins.mimg.dim & 7;
-	unsigned n = kImageCoords[dim];
+	const bool a16 = ins.mimg.a16;
+	unsigned word = 0;
+	out.clear();
+	auto whole = [&](unsigned n) {
+		for (unsigned i = 0; i < n; i++)
+			out.push_back({ word++, -1 });
+	};
+	auto group = [&](unsigned n) {
+		if (!a16)
+			return whole(n);
+		for (unsigned i = 0; i < n; i++)
+			out.push_back({ word + i / 2, int(i % 2) });
+		word += (n + 1) / 2;
+	};
+	const unsigned place = kImageCoords[dim];
 	if (op <= 0x1f)
 	{
 		if (op == 0x0e)
-			return 1;  // the level whose size is asked
-		if (op == 0x01 || op == 0x04 || op == 0x05 || op == 0x09 || op == 0x0b)
-			n++;  // the level
-		return n;
+		{
+			group(1);  // the level whose size is asked
+			return true;
+		}
+		const bool level = op == 0x01 || op == 0x04 || op == 0x05 || op == 0x09 || op == 0x0b;
+		group(place + (level ? 1u : 0u));
+		return true;
 	}
 	if (op >= 0x20 && op <= 0x5f)
 	{
 		const unsigned form = op & 7;
 		if (op & 0x10)
-			n++;
+			whole(1);  // the offset
 		if (form == 5 || form == 6)
-			n++;
+			group(1);  // the bias
 		if (op & 8)
-			n++;
+			whole(1);  // the z-compare
 		if (op <= 0x3f && (form == 2 || form == 3))
-			n += 2 * kImageGradients[dim];
-		if (form == 1 || form == 3 || form == 4 || form == 6)
-			n++;
-		return n;
+		{
+			group(kImageGradients[dim]);
+			group(kImageGradients[dim]);
+		}
+		const bool after = form == 1 || form == 3 || form == 4 || form == 6;
+		group(place + (after ? 1u : 0u));
+		return true;
 	}
 	if (op == 0x60 || op == 0x80)
-		return n;
+	{
+		group(place);
+		return true;
+	}
 	if (op >= 0x68 && op <= 0x6f)
 	{
-		n += 2 * kImageGradients[dim];
-		n += ((op >> 2) & 1) + ((op >> 1) & 1) + (op & 1);  // offset, z-compare, clamp
-		return n;
+		if ((op >> 2) & 1)
+			whole(1);  // the offset
+		if ((op >> 1) & 1)
+			whole(1);  // the z-compare
+		group(kImageGradients[dim]);
+		group(kImageGradients[dim]);
+		group(place + (op & 1));  // the clamp
+		return true;
 	}
-	return 0;
+	return false;
+}
+
+// How many address registers an image instruction reads. 0 for an instruction the door does not read (refused at
+// emission).
+static unsigned mimg_address_count(const MInst &ins)
+{
+	std::vector<ImageAddress> layout;
+	if (!mimg_address_layout(ins, layout) || layout.empty())
+		return 0;
+	return layout.back().word + 1;
 }
 
 bool Door::build_blocks()
@@ -1519,6 +1567,8 @@ void Door::register_use(const MInst &ins, std::array<bool, 128> &rsr, std::array
 			components += (ins.mimg.dmask >> c) & 1;
 		if (op >= 0x40 && op <= 0x5f)
 			components = 4;  // a gather returns four values whatever the mask
+		if (ins.mimg.d16 && op != 0x0e && !(op >= 0x0f && op <= 0x1f))
+			components = (components + 1) / 2;  // 16-bit data: two values to a register
 		if (op >= 0x08 && op <= 0x0b)
 			r_v(ins.mimg.vdata, components);
 		else if (op >= 0x0f && op <= 0x1f)
@@ -4401,8 +4451,8 @@ bool Door::emit_mimg(const MInst &ins)
 {
 	const MimgFields &m = ins.mimg;
 	const unsigned op = ins.opcode;
-	if (m.a16 || m.d16)
-		return refuse_at(ins, "an image access with 16-bit addresses or data");
+	if (m.d16 && (op == 0x0e || (op >= 0x0f && op <= 0x1f)))
+		return refuse_at(ins, "an image size query or atomic with 16-bit data");
 	if (m.tfe || m.lwe)
 		return refuse_at(ins, "an image access that also returns a fault flag");
 	if (m.r128)
@@ -4419,11 +4469,17 @@ bool Door::emit_mimg(const MInst &ins)
 	const bool msaa = dim >= 6;
 
 	// The address registers in order: the first in vaddr; with nsa, each further one a byte of the extra words
-	// (Mesa ACO, aco_assembler.cpp: one register number per byte, after the instruction's two words).
+	// (Mesa ACO, aco_assembler.cpp: one register number per byte, after the instruction's two words). Which value
+	// lies in which register, and in which half of it with 16-bit addresses: mimg_address_layout.
+	std::vector<ImageAddress> layout;
+	if (!mimg_address_layout(ins, layout) && op <= 0x80)
+		return refuse_at(ins, "an image instruction this door does not read");
 	unsigned next = 0;
 	bool short_of_registers = false;
-	auto address = [&]() -> Value * {
-		const unsigned k = next++;
+	auto h2f = [&](Value *v16) { return dx(DXIL::Op::LegacyF16ToF32, t_f32(), nullptr, { v16 }); };
+	auto f2h = [&](Value *f) { return band(dx(DXIL::Op::LegacyF32ToF16, t_i32(), nullptr, { f }), c32(0xffff)); };
+	auto address_word = [&](const ImageAddress &a) -> Value * {
+		const unsigned k = a.word;
 		if (m.nsa == 0 || k == 0)
 			return rv(m.vaddr + k);
 		const unsigned i = k - 1;
@@ -4434,7 +4490,42 @@ bool Door::emit_mimg(const MInst &ins)
 		}
 		return rv((ins.address_words[i / 4] >> (8 * (i % 4))) & 0xff);
 	};
-	// The components the mask names, one register each, in order.
+	// The next address value as a whole number: a 16-bit one zero-extended (whole-number places are unsigned).
+	auto address = [&]() -> Value * {
+		const unsigned k = next++;
+		if (k >= layout.size())
+		{
+			short_of_registers = true;
+			return c32(0);
+		}
+		Value *w = address_word(layout[k]);
+		if (layout[k].half < 0)
+			return w;
+		return layout[k].half ? lshr(w, c32(16)) : band(w, c32(0xffff));
+	};
+	// The next address value as a floating-point number: a 16-bit one is a half.
+	auto faddress = [&]() -> Value * {
+		const bool half = next < layout.size() && layout[next].half >= 0;
+		Value *v = address();
+		return half ? h2f(v) : as_f(v);
+	};
+	// The registers the results go into: one value to a register, or with 16-bit data (d16) two to a register, the
+	// first in the low half, as halves (a last single one leaves the high half zero).
+	auto put_values = [&](Value *const *values, unsigned k) {
+		if (!m.d16)
+		{
+			for (unsigned i = 0; i < k; i++)
+				wv(m.vdata + i, values[i]);
+			return;
+		}
+		for (unsigned i = 0; i < k; i += 2)
+		{
+			Value *lo = f2h(as_f(values[i]));
+			Value *hi = i + 1 < k ? f2h(as_f(values[i + 1])) : c32(0);
+			wv(m.vdata + i / 2, bor(lo, shl(hi, c32(16))));
+		}
+	};
+	// The components the mask names, in order.
 	auto put_components = [&](Value *v4, Type *elem) {
 		Value *got[4];
 		unsigned k = 0;
@@ -4444,8 +4535,7 @@ bool Door::emit_mimg(const MInst &ins)
 				Value *x = extract(v4, c, elem);
 				got[k++] = elem == t_f32() ? as_i(x) : x;
 			}
-		for (unsigned i = 0; i < k; i++)
-			wv(m.vdata + i, got[i]);
+		put_values(got, k);
 	};
 	const unsigned first_reg = m.srsrc * 4;
 	if (first_reg <= kLastSgpr && facts[first_reg].kind == FactKind::RootBuffer)
@@ -4527,10 +4617,26 @@ bool Door::emit_mimg(const MInst &ins)
 		}
 		if (store)
 		{
+			// The values the mask names, in order: one to a register, or with 16-bit data two to a register as
+			// halves, the first in the low half.
 			Value *vals[4];
 			unsigned k = 0;
 			for (unsigned i = 0; i < 4; i++)
-				vals[i] = (m.dmask & (1u << i)) ? as_f(rv(m.vdata + k++)) : cf(0.0f);
+			{
+				if (!(m.dmask & (1u << i)))
+				{
+					vals[i] = cf(0.0f);
+					continue;
+				}
+				if (m.d16)
+				{
+					Value *w = rv(m.vdata + k / 2);
+					vals[i] = h2f(k % 2 ? lshr(w, c32(16)) : band(w, c32(0xffff)));
+				}
+				else
+					vals[i] = as_f(rv(m.vdata + k));
+				k++;
+			}
 			BasicBlock *cont = nullptr;
 			guard_begin(&cont);
 			dx(DXIL::Op::TextureStore, t_void(), t_f32(),
@@ -4577,21 +4683,21 @@ bool Door::emit_mimg(const MInst &ins)
 		Value *s = nullptr;
 		if (!sampler_handle(ins, m.ssamp * 4, &s))
 			return false;
-		Value *dref = compare ? as_f(address()) : nullptr;
+		Value *dref = compare ? faddress() : nullptr;
 		const unsigned grads = kImageGradients[dim];
 		Value *ddx[3] = { undef_f, undef_f, undef_f }, *ddy[3] = { undef_f, undef_f, undef_f };
 		if (form == 2 || form == 3)
 		{
 			for (unsigned i = 0; i < grads; i++)
-				ddx[i] = as_f(address());
+				ddx[i] = faddress();
 			for (unsigned i = 0; i < grads; i++)
-				ddy[i] = as_f(address());
+				ddy[i] = faddress();
 		}
 		Value *c[4] = { undef_f, undef_f, undef_f, undef_f };
 		for (unsigned i = 0; i < coords_of[dim]; i++)
-			c[i] = as_f(address());
-		Value *lod = form == 4 ? as_f(address()) : cf(0.0f);
-		Value *clamp = form == 3 ? as_f(address()) : undef_f;
+			c[i] = faddress();
+		Value *lod = form == 4 ? faddress() : cf(0.0f);
+		Value *clamp = form == 3 ? faddress() : undef_f;
 		if (short_of_registers)
 			return refuse_at(ins, "an image address with more registers than its extra words name");
 		Vector<Value *> args = { h, s, c[0], c[1], c[2], c[3], undef_i, undef_i, undef_i };
@@ -4617,12 +4723,14 @@ bool Door::emit_mimg(const MInst &ins)
 		Value *v = dx(opx, t_v4(t_f32()), t_v4(t_f32()), std::move(args));
 		if (compare)
 		{
-			// The comparison gives one value; it goes into each register the mask names.
+			// The comparison gives one value; it goes into each place the mask names.
 			Value *r = as_i(extract(v, 0, t_f32()));
+			Value *same[4];
 			unsigned k = 0;
 			for (unsigned i = 0; i < 4; i++)
 				if (m.dmask & (1u << i))
-					wv(m.vdata + k++, r);
+					same[k++] = r;
+			put_values(same, k);
 		}
 		else
 			put_components(v, t_f32());
@@ -4659,10 +4767,10 @@ bool Door::emit_mimg(const MInst &ins)
 		Value *s = nullptr;
 		if (!sampler_handle(ins, m.ssamp * 4, &s))
 			return false;
-		Value *dref = compare ? as_f(address()) : nullptr;
+		Value *dref = compare ? faddress() : nullptr;
 		Value *c[4] = { undef_f, undef_f, undef_f, undef_f };
 		for (unsigned i = 0; i < coords_of[dim]; i++)
-			c[i] = as_f(address());
+			c[i] = faddress();
 		if (short_of_registers)
 			return refuse_at(ins, "an image address with more registers than its extra words name");
 		Vector<Value *> args = { h, s, c[0], c[1], c[2], c[3], undef_i, undef_i, c32(channel) };
@@ -4673,8 +4781,7 @@ bool Door::emit_mimg(const MInst &ins)
 		Value *got[4];
 		for (unsigned i = 0; i < 4; i++)
 			got[i] = as_i(extract(v, i, t_f32()));
-		for (unsigned i = 0; i < 4; i++)
-			wv(m.vdata + i, got[i]);
+		put_values(got, 4);
 		return true;
 	}
 
@@ -4850,8 +4957,8 @@ std::string Door::reading() const
 
 // What the shader's code does, counted, for every shader of the program's (ExCorvus, 2026-12-01: "analyze the code of
 // these shaders what they really do, instead of thinking about them as shaders"): what it reads and writes, what kind
-// of work it does, its loops, and how it uses the four registers s0..s3 where its table does not name them. Counts and
-// roles only, never the code itself.
+// of work it does, its loops, and how it uses what the four registers s0..s3 hold at its start where its table does not
+// name them. Counts and roles only, never the code itself.
 std::string Door::analysis() const
 {
 	unsigned n_instr = 0, branches = 0, loops = 0, ends = 0, barriers = 0, scalar = 0, getpc = 0, setpc = 0, messages = 0;
@@ -4865,19 +4972,24 @@ std::string Door::analysis() const
 	         lane = 0, dpp = 0, other_valu = 0, exports = 0;
 	std::string four;
 	unsigned four_noted = 0;
+	std::array<bool, 4> four_written{};
 
 	for (auto &ins : code())
 	{
 		n_instr++;
 		const unsigned op = ins.opcode;
-		// How the four registers s0..s3 are used: as what, by which instruction.
+		// How what the four registers s0..s3 hold at the start is used: as what, by which instruction. Only reads of a
+		// register the door found read before it is written (input_s) and not yet written in the code's order; a read
+		// after the shader filled the register itself says nothing about what it was given.
 		{
 			std::array<bool, 128> rsr{}, wsr{};
 			std::array<bool, 256> rvr{}, wvr{};
 			register_use(ins, rsr, wsr, rvr, wvr);
 			bool reads_four = false;
 			for (unsigned r = 0; r < 4; r++)
-				reads_four = reads_four || (rsr[r] && !named_by_table(r));
+				reads_four = reads_four || (rsr[r] && input_s[r] && !four_written[r] && !named_by_table(r));
+			for (unsigned r = 0; r < 4; r++)
+				four_written[r] = four_written[r] || wsr[r];
 			if (reads_four && four_noted < 8)
 			{
 				const char *role = "a value";
@@ -5122,7 +5234,7 @@ std::string Door::analysis() const
 	         srv, uav, cbv, samplers, tables, constants, addresses, fixed, heaps, sampler_tables);
 	s += line;
 	if (!four.empty())
-		s += "  s0..s3: " + four + "\n";
+		s += "  s0..s3 as given at the start: " + four + "\n";
 	return s;
 }
 
