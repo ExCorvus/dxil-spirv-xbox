@@ -40,10 +40,13 @@ namespace {
 constexpr std::uint32_t kLiteralCode = 255;
 
 // Ranges of a non-VGPR source field (AMDGPUDisassembler.cpp, decodeNonVGPRSrcOp / decodeSpecialReg32). The
-// ordinary scalar register file of this generation is 0..101; 102..111 and 124..127 name special registers;
-// 112..123 are the trap temporaries. Inline constants: 128..192 = 0..64, 193..208 = -1..-16,
-// 240..248 = the float constants (see inline_constant); 255 = the literal constant word.
-constexpr std::uint32_t kSgprLast = 101;
+// ordinary scalar register file of this generation (RDNA, GFX10) is 0..105: the disassembler's largest scalar
+// register is SGPR_MAX_GFX10 = 105 there, and the flat-scratch and xnack-mask names of 102..105 belong to the generation
+// before it (until 2026-12-01 this reader took 0..101, that older rule, and the door refused s104 as "a scalar
+// register this door does not carry"). 106..111 and 124..127 name special registers; 112..123 are the trap
+// temporaries. Inline constants: 128..192 = 0..64, 193..208 = -1..-16, 240..248 = the float constants (see
+// inline_constant); 255 = the literal constant word.
+constexpr std::uint32_t kSgprLast = 105;
 constexpr std::uint32_t kInlineFirst = 128;
 constexpr std::uint32_t kVgprFirst = 256;  // a 9-bit field with bit 8 set
 

@@ -717,6 +717,24 @@ int main(int argc, char **argv)
 	other_register.name = "door_setreg_other_register";
 	other_register.code.insert(other_register.code.begin(), { 0xB0000000u | (21u << 23) | (2u | (0u << 6) | (0u << 11)), 1u });
 	other_register.expect_made = false;
+	// The images shader with its table's address moved into s[104:105] and read from there: on RDNA 102..105 are
+	// ordinary scalar registers. Made.
+	Shader high_registers = {
+		"door_registers_102_to_105",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xBEE80402u,               // s_mov_b64 s[104:105], s[2:3]
+			0xF40C0234u, 0xFA000000u,  // s_load_dwordx8 s[8:15], s[104:105], 0x0
+			0xF40C0434u, 0xFA000020u,  // s_load_dwordx8 s[16:23], s[104:105], 0x20
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xF0001F08u, 0x00020400u,  // image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:2D unorm
+			0xF0201F08u, 0x00040400u,  // image_store v[4:7], v[0:1], s[16:23] dmask:0xf dim:2D unorm
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2, { { 0x0300, 0, 0, 0, 0x0208 }, { 0x0303, 8, 1, 0, 0x0208 } }, { 8, 8, 1 }, 32,
+		kUser4 | kTwoThreadNumbers, 0, false, true,
+	};
+
 	// A buffer read and written by element number (idxen): the description at place 0 of the table in s2, a writable
 	// buffer whose element size the second table gives as 16 bytes (word 3). Made: element v0 times 16. With no size
 	// given (0), refused by name.
@@ -767,7 +785,7 @@ int main(int argc, char **argv)
 	                                                  0xBE800000u | (126u << 16) | (4u << 8) | 126u });
 
 	int failures = 0;
-	for (const Shader *s : { &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	for (const Shader *s : { &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,
