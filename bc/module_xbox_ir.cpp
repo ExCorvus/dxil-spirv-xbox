@@ -110,7 +110,7 @@ void note_door_result(bool made, const std::string &reason, const std::string &n
 		g_door_waiting++;
 		g_door_reasons[reason]++;
 		if (g_door_waiting <= 24)
-			LOGE("xbox door: a shader of the program (%s) not made yet: %s\n", name.c_str(), reason.c_str());
+			LOGE("xbox door: a shader of the program (%s): the reading stops at: %s\n", name.c_str(), reason.c_str());
 	}
 	unsigned seen = g_door_made + g_door_waiting;
 	if (seen <= 4 || (seen & (seen - 1)) == 0)
@@ -130,8 +130,9 @@ void note_door_result(bool made, const std::string &reason, const std::string &n
 			text += "x ";
 			text += top[i].second;
 		}
-		LOGE("xbox door: %u shaders of the program seen: %u made, %u not made yet%s%s\n", seen, g_door_made,
-		     g_door_waiting, top.empty() ? "" : "; why:", text.c_str());
+		// Worded as a state, not as a list of things to do (AGENTS.md rule 14 of whiwhi; ExCorvus, 2026-12-03).
+		LOGE("xbox door: %u shaders of the program seen: %u written for the card, %u where the reading stops%s%s\n",
+		     seen, g_door_made, g_door_waiting, top.empty() ? "" : "; where it stops:", text.c_str());
 	}
 }
 
