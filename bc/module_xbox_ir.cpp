@@ -135,6 +135,16 @@ void note_door_result(bool made, const std::string &reason, const std::string &n
 	}
 }
 
+// Whether this is a measuring run: the weave's switch WHIWHI_MEASURE=1, read once.
+bool door_notes_wanted()
+{
+	static const bool wanted = [] {
+		const char *value = getenv("WHIWHI_MEASURE");
+		return value && value[0] == '1';
+	}();
+	return wanted;
+}
+
 // The readings of the first 64 shaders go to a file on this PC, in the weave's own folder: never into the project,
 // for they hold words of the program's own shaders. They are there to find where a shader states its settings.
 // What every shader's code does, counted, goes to a file of its own beside the readings (on this PC only).
@@ -6006,15 +6016,22 @@ Module *parseXboxMachineCode(LLVMContext &context, const void *data, size_t size
 		note_door_result(true, std::string(), std::string(label) + ": " + door.summary());
 	else
 		note_door_result(false, door.reason(), std::string(label) + door.where() + detail);
-	const int category = door.lane_category();
-	const std::string outcome =
-	    made ? "made (" + door.summary() + ")" : "not made: " + door.reason() + door.where() + detail;
-	note_analysis(label, kLaneCategories[category], outcome, door.analysis());
-	const std::string turn = door.colour_turn();
-	if (!turn.empty())
-		note_colour_turn(label, outcome, turn);
-	if (g_readings_left[category].load() > 0)
-		note_reading(category, label, outcome, door.reading());
+	// The notes about a shader (what its code does, counted; the colour turn; the readings) are a measurement: each
+	// is put together and written to a file on this PC while the program's pipeline request waits, under the lock all
+	// shaders share. They are made only in a measuring run (WHIWHI_MEASURE=1, the weave's own switch). Outside one the
+	// door reads the shader, writes the card's shader, and counts made and not made in the log, nothing more.
+	if (door_notes_wanted())
+	{
+		const int category = door.lane_category();
+		const std::string outcome =
+		    made ? "made (" + door.summary() + ")" : "not made: " + door.reason() + door.where() + detail;
+		note_analysis(label, kLaneCategories[category], outcome, door.analysis());
+		const std::string turn = door.colour_turn();
+		if (!turn.empty())
+			note_colour_turn(label, outcome, turn);
+		if (g_readings_left[category].load() > 0)
+			note_reading(category, label, outcome, door.reading());
+	}
 	return made ? module : nullptr;
 }
 
