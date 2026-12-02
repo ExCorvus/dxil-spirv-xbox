@@ -57,9 +57,28 @@ struct DoorInput {
     std::uint32_t wave_lanes_min = 0;   // MinimumExpectedWaveLaneCount
     std::uint32_t wave_lanes_max = 0;   // MaximumExpectedWaveLaneCount
     bool has_stage = false;
-    std::uint32_t stage = 0;            // PSVShaderKind: 5 = compute
+    std::uint32_t stage = 0;            // PSVShaderKind: 0 pixel, 1 vertex, 5 compute, 13 mesh, 14 amplification
     bool has_threads = false;
     std::uint32_t threads[3] = {0, 0, 0};
+
+    // The inputs and outputs a drawing stage declares, exactly as the program wrote them: the container's
+    // signature parts ('ISG1' / 'OSG1', or the older 'ISGN' / 'OSGN' / 'OSG5'), and the elements 'PSV0' lists
+    // after its resources when its runtime information is of the second public version or later (they also carry
+    // each element's interpolation mode). A part that is there but cannot be read is said in signature_reason.
+    bool has_inputs = false, has_outputs = false;
+    Signature inputs, outputs;
+    std::string signature_reason;
+    struct PsvElement {
+        std::string name;
+        std::vector<std::uint32_t> indexes;  // one semantic index per row
+        std::uint8_t rows = 0, start_row = 0, columns = 0, start_column = 0;
+        std::uint8_t kind = 0;               // PSVSemanticKind (the system value of the element)
+        std::uint8_t component_type = 0;     // PSVComponentType
+        std::uint8_t interpolation = 0;      // PSVInterpolationMode (0 undefined, 1 constant, 2 linear, ...)
+        std::uint8_t dynamic_mask_and_stream = 0;
+    };
+    bool has_psv_elements = false;
+    std::vector<PsvElement> psv_inputs, psv_outputs, psv_patch_or_primitive;
 
     // The 'DXIL' part's directory.
     std::vector<ProgramDirectoryEntry> entries;
