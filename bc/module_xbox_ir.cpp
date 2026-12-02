@@ -410,6 +410,7 @@ private:
 	// Scalar registers read where no path from the start has written them: what the program really expects at its
 	// start (find_inputs). A register in input_s but not here is written on some ways to the read and not on others.
 	std::array<bool, 128> strong_s{};
+	std::array<bool, 256> strong_v{};
 
 	bool build_blocks();
 	void wave_evidence(unsigned *w32, unsigned *w64, bool *lane_level, std::string *which = nullptr) const;
@@ -1965,6 +1966,43 @@ bool Door::find_inputs()
 	input_s.fill(false);
 	input_v.fill(false);
 	strong_s.fill(false);
+	strong_v.fill(false);
+	// The vector registers by layers too (ExCorvus, 2026-12-03: "i feel like all of those have the same reason"): the
+	// filter above was built for the scalar side only, and a vector register written in some layers and read where
+	// the layers meet was still taken as a value the program expects at its start. For v0 to v2 that read as "a
+	// thread number its setup words do not give it", the door's largest reason (1,051 of 4,096, port start of
+	// 2026-12-02 23:51). The vector registers written on SOME path to each block's end:
+	std::vector<std::array<bool, 256>> vmay_out(blocks.size()), vmay_in(blocks.size());
+	for (auto &o : vmay_out)
+		o.fill(false);
+	changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (size_t bi = 0; bi < blocks.size(); bi++)
+		{
+			auto &b = blocks[bi];
+			std::array<bool, 256> w{};
+			for (int p : b.pred)
+				for (int r = 0; r < 256; r++)
+					w[r] = w[r] || vmay_out[p][r];
+			vmay_in[bi] = w;
+			for (size_t i = b.first; i <= b.last; i++)
+			{
+				std::array<bool, 128> rs{}, ws{};
+				std::array<bool, 256> rv{}, wvv{};
+				register_use(code()[i], rs, ws, rv, wvv);
+				for (int r = 0; r < 256; r++)
+					if (wvv[r])
+						w[r] = true;
+			}
+			if (w != vmay_out[bi])
+			{
+				vmay_out[bi] = w;
+				changed = true;
+			}
+		}
+	}
 	std::vector<std::array<bool, 256>> vout(blocks.size());
 	// The vector side, the same way.
 	for (auto &o : vout)
@@ -2014,6 +2052,7 @@ bool Door::find_inputs()
 		std::array<bool, 128> w = b.written_in;
 		std::array<bool, 128> may = may_in[bi];
 		std::array<bool, 256> wv = vin[bi];
+		std::array<bool, 256> mayv = vmay_in[bi];
 		for (size_t i = b.first; i <= b.last; i++)
 		{
 			std::array<bool, 128> rs{}, ws{};
@@ -2027,14 +2066,18 @@ bool Door::find_inputs()
 					strong_s[r] = true;
 			}
 			for (int r = 0; r < 256; r++)
+			{
 				if (rv[r] && !wv[r])
 					input_v[r] = true;
+				if (rv[r] && !mayv[r])
+					strong_v[r] = true;
+			}
 			for (int r = 0; r < 128; r++)
 				if (ws[r])
 					w[r] = may[r] = true;
 			for (int r = 0; r < 256; r++)
 				if (wvv[r])
-					wv[r] = true;
+					wv[r] = mayv[r] = true;
 		}
 	}
 	return true;
@@ -2182,7 +2225,7 @@ bool Door::check_inputs()
 	if (reads_tg_size && !wave)
 		return refuse("the program reads its group's wave count and place, and nothing says how many lanes its wave has");
 	for (unsigned v = thread_id_vgprs; v < 3; v++)
-		if (input_v[v])
+		if (input_v[v] && strong_v[v])
 			return refuse("the program reads a thread number its setup words do not give it");
 	if (uses_lds && !lds_bytes)
 		return refuse("the program uses the memory its group shares, which its setup words do not reserve");

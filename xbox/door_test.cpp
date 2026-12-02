@@ -506,6 +506,22 @@ int main(int argc, char **argv)
 		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
 	};
 
+	// v2 written in one layer only and read after the layers meet, in a shader whose setup words give it one thread
+	// number: no value the program expects at its start; made (the same rule as for s0 above, on the vector side).
+	Shader vector_written_in_one_layer = {
+		"door_wave32_vector_written_in_one_layer",
+		{
+			0x7D88008Fu,  // v_cmp_gt_u32 vcc_lo, 15, v0
+			0xBE8C3C6Au,  // s_and_saveexec_b32 s12, vcc_lo
+			0xBF880001u,  // s_cbranch_execz 1 (over the v_mov)
+			0x7E040280u,  // v_mov_b32 v2, 0
+			0x887E0C7Eu,  // s_or_b32 exec_lo, exec_lo, s12
+			0x4A020102u,  // v_add_nc_u32 v1, v2, v0
+			0xBF810000u,  // s_endpgm
+		},
+		table_s2, buffer_uav, { 32, 1, 1 }, 32, kUser4, 0, false, true,
+	};
+
 	// A buffer's descriptor loaded in one layer only and used after the layers meet: the way that skipped the load
 	// does not make the descriptor differ; made.
 	Shader descriptor_in_one_layer = {
@@ -897,7 +913,7 @@ int main(int argc, char **argv)
 	int failures = 0;
 	for (const Shader *s : { &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
-	                         &wave_place, &written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
+	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,
 	                         &shape_jump_into_inner_loop, &unnamed_user, &mismatch, &refused })
