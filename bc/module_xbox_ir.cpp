@@ -406,6 +406,14 @@ private:
 	int scratch_reg = -1;
 	bool reads_tg_size = false;
 	unsigned thread_id_vgprs = 1;
+	// A drawing stage (a vertex or pixel shader, 'PSV0' stage 1 or 0): no group, no thread numbers; its inputs and
+	// outputs are the program's own lists ('ISG1', 'OSG1'). The parameters a vertex shader exports (targets 32 and
+	// up) are the registers of the output elements without a system value, in register order.
+	bool drawing = false;
+	std::vector<uint32_t> param_registers;
+	bool read_drawing_setup();
+	bool emit_exp(const MInst &ins);
+	bool output_element(const MInst &ins, unsigned channel, unsigned *id, unsigned *col, bool *is_float);
 	std::array<bool, 128> input_s{};
 	std::array<bool, 256> input_v{};
 	// Scalar registers read where no path from the start has written them: what the program really expects at its
@@ -2167,6 +2175,12 @@ bool Door::check_inputs()
 		}
 		if (int(r) == scratch_reg)
 			return refuse("the program reads its scratch offset (it keeps registers in memory)");
+		if (drawing && r >= user_sgprs && strong_s[r])
+		{
+			other += other.empty() ? "s" : " s";
+			other += std::to_string(r);
+			continue;
+		}
 		// Written on some ways to the read and not on others: not a value the program expects at its start
 		// (find_inputs, the layers); it starts at zero.
 		if (!strong_s[r])
@@ -2222,7 +2236,23 @@ bool Door::check_inputs()
 		return refuse("the program reads a user register its table does not name", unnamed_user + uses);
 	}
 	if (!other.empty())
-		return refuse("the program reads a register at its start that its setup words do not give it", other);
+		return refuse(drawing ? "a drawing shader reads a scalar register at its start beyond its user registers: not yet"
+		                      : "the program reads a register at its start that its setup words do not give it",
+		              other);
+	if (drawing)
+	{
+		// What a vertex or pixel shader finds in its vector registers at its start (the vertex's number, the
+		// interpolation weights, the pixel's position) comes with the next pieces.
+		std::string read;
+		for (unsigned v = 0; v < 256; v++)
+			if (input_v[v])
+				read += (read.empty() ? "v" : " v") + std::to_string(v);
+		if (!read.empty())
+			return refuse("a drawing shader reads a vector register at its start (its inputs): not yet", read);
+		if (uses_lds)
+			return refuse("a drawing shader uses group memory: not yet");
+		return true;
+	}
 	if (reads_tg_size && !wave)
 		return refuse("the program reads its group's wave count and place, and nothing says how many lanes its wave has");
 	for (unsigned v = thread_id_vgprs; v < 3; v++)
@@ -2918,10 +2948,109 @@ bool Door::emit_instruction(const MInst &ins, size_t)
 	case WalkFormat::kMtbuf: return emit_mubuf(ins, true, ins.mtbuf.format);
 	case WalkFormat::kMimg: return emit_mimg(ins);
 	case WalkFormat::kFlat: return refuse_at(ins, "a memory access by address (flat, global or scratch)");
-	case WalkFormat::kExp: return refuse_at(ins, "an export (a drawing shader's output)");
+	case WalkFormat::kExp:
+		if (!drawing)
+			return refuse_at(ins, "an export (a drawing shader's output)");
+		return emit_exp(ins);
 	case WalkFormat::kVintrp: return refuse_at(ins, "an attribute interpolation (a drawing shader's input)");
 	default: return refuse_at(ins, "an instruction of a format this door does not read");
 	}
+}
+
+// ------------------------------------------------------------------------------------------------- drawing stages
+
+// What a drawing stage's setup gives it at its start. The chip's setup words for these stages
+// (SPI_SHADER_PGM_RSRC2_VS / _PS in AMD's public register list) are not found yet in the program's modules; what
+// is known is the record's own count of user registers (+0x14, upper half), which the calculating shaders' setup
+// words were checked against (read_setup_words). Every other register a drawing stage reads at its start is said by
+// name in check_inputs ("not yet").
+bool Door::read_drawing_setup()
+{
+	const auto &m = in.module;
+	const size_t at = in.program.record_offset + 0x14;
+	if (at + 4 > m.size())
+		return refuse("the shader's record is shorter than its compiler writes it");
+	const uint32_t word = uint32_t(m[at]) | (uint32_t(m[at + 1]) << 8) | (uint32_t(m[at + 2]) << 16) |
+	                      (uint32_t(m[at + 3]) << 24);
+	user_sgprs = word >> 16;
+	thread_id_vgprs = 0;
+	return true;
+}
+
+// The output element an export writes for one of its four channels, by AMD's public export targets: 0 to 7 the
+// colour targets (the element with system value 64, "a render target", and that index), 12 the position (system
+// value 1), 32 and up the parameters (the k-th register of the elements without a system value). The channel is a
+// component of the element's register; the element must name it in its mask.
+bool Door::output_element(const MInst &ins, unsigned channel, unsigned *id, unsigned *col, bool *is_float)
+{
+	const uint32_t tgt = ins.exp.tgt;
+	const auto &els = in.outputs.elements;
+	for (size_t i = 0; i < els.size(); i++)
+	{
+		const SignatureElement &e = els[i];
+		bool match = false;
+		if (in.stage == 0 && tgt <= 7)
+			match = e.system_value == 64 && e.index == tgt;
+		else if (in.stage == 1 && tgt == 12)
+			match = e.system_value == 1;
+		else if (in.stage == 1 && tgt >= 32 && tgt - 32 < param_registers.size())
+			match = e.system_value == 0 && e.shader_register == param_registers[tgt - 32];
+		if (!match || !(e.mask & (1u << channel)))
+			continue;
+		unsigned first = 0;
+		while (first < 4 && !(e.mask & (1u << first)))
+			first++;
+		*id = unsigned(i);
+		*col = channel - first;
+		*is_float = e.component_type == 3;
+		return true;
+	}
+	return false;
+}
+
+// An export: each enabled channel's register stored into the output element it names (dx.op.storeOutput), in the
+// lanes that are live. Not yet: the compressed form (two 16-bit values in a register), the depth, stencil and mask
+// export (target 8), the other position slots (13 to 15), the primitive export (20), and a pixel export that names
+// the valid mask while the program changes its lane mask (which pixels it throws away - the next pieces).
+bool Door::emit_exp(const MInst &ins)
+{
+	const uint32_t tgt = ins.exp.tgt;
+	if (tgt == 9)
+		return true;  // the null target: the export writes nothing
+	if (ins.exp.compr)
+		return refuse_at(ins, "a compressed export (two 16-bit values in a register): not yet");
+	if (in.stage == 0 && tgt == 8)
+		return refuse_at(ins, "an export of depth, stencil or sample mask: not yet");
+	if (in.stage == 1 && tgt >= 13 && tgt <= 15)
+		return refuse_at(ins, "an export to a further position slot (clip or cull distances, point size): not yet");
+	if (in.stage == 0 && ins.exp.vm && exec_dynamic)
+		return refuse_at(ins, "a pixel export naming the live pixels while the program changes its lane mask: not yet");
+	const bool known = (in.stage == 0 && tgt <= 7) || (in.stage == 1 && (tgt == 12 || tgt >= 32));
+	if (!known)
+		return refuse_at(ins, "an export to a target of a kind this door does not read");
+	struct Store
+	{
+		unsigned id, col;
+		Value *v;
+	};
+	std::vector<Store> stores;
+	for (unsigned c = 0; c < 4; c++)
+	{
+		if (!(ins.exp.en & (1u << c)))
+			continue;
+		unsigned id = 0, col = 0;
+		bool is_float = false;
+		if (!output_element(ins, c, &id, &col, &is_float))
+			return refuse_at(ins, "an export to a component the program's output list does not name");
+		Value *v = rv(ins.exp.src[c]);
+		stores.push_back({ id, col, is_float ? as_f(v) : v });
+	}
+	BasicBlock *cont = nullptr;
+	guard_begin(&cont);
+	for (auto &s : stores)
+		dx(DXIL::Op::StoreOutput, t_void(), s.v->getType(), { c32(s.id), c32(0), c32(s.col), s.v });
+	guard_end(cont);
+	return true;
 }
 
 // ---------------------------------------------------------------------------------------------------- scalar ALU
@@ -5927,28 +6056,108 @@ bool Door::emit_metadata()
 	Vector<MDOperand *> props;
 	props.push_back(meta_u(uint32_t(DXIL::ShaderPropertyTag::ShaderFlags)));
 	props.push_back(ctx.construct<ConstantAsMetadata>(&mod, c64(0)));
-	props.push_back(meta_u(uint32_t(DXIL::ShaderPropertyTag::NumThreads)));
-	props.push_back(node({ meta_u(threads[0]), meta_u(threads[1]), meta_u(threads[2]) }));
+	if (!drawing)
+	{
+		props.push_back(meta_u(uint32_t(DXIL::ShaderPropertyTag::NumThreads)));
+		props.push_back(node({ meta_u(threads[0]), meta_u(threads[1]), meta_u(threads[2]) }));
+	}
 	if (wave)
 	{
 		// The wave size the program was made for: its lane masks and lane functions count on it.
 		props.push_back(meta_u(uint32_t(DXIL::ShaderPropertyTag::WaveSize)));
 		props.push_back(node({ meta_u(wave) }));
 	}
+
+	// A drawing stage's signatures: each element of the program's own lists, its name, index, system value and
+	// component type unchanged (the graphics library links one stage's outputs to the next stage's inputs by name),
+	// one row at the element's register, its columns from its mask. A pixel input's interpolation mode is the one
+	// 'PSV0' gives for it; where 'PSV0' gives none, linear at the centre for an ordinary input and linear without
+	// perspective for the position (the weave's measured reading of the program's pixel shaders, 2026-11-28).
+	Vector<MDOperand *> signatures[2];
+	if (drawing)
+	{
+		for (int output = 0; output < 2; output++)
+		{
+			const auto &els = output ? in.outputs.elements : in.inputs.elements;
+			const auto &psv = output ? in.psv_outputs : in.psv_inputs;
+			for (size_t i = 0; i < els.size(); i++)
+			{
+				const SignatureElement &e = els[i];
+				DXIL::Semantic semantic = DXIL::Semantic::User;
+				switch (e.system_value)
+				{
+				case 0: semantic = DXIL::Semantic::User; break;
+				case 1: semantic = DXIL::Semantic::Position; break;
+				case 2: semantic = DXIL::Semantic::ClipDistance; break;
+				case 3: semantic = DXIL::Semantic::CullDistance; break;
+				case 4: semantic = DXIL::Semantic::RenderTargetArrayIndex; break;
+				case 5: semantic = DXIL::Semantic::ViewPortArrayIndex; break;
+				case 6: semantic = DXIL::Semantic::VertexID; break;
+				case 7: semantic = DXIL::Semantic::PrimitiveID; break;
+				case 8: semantic = DXIL::Semantic::InstanceID; break;
+				case 9: semantic = DXIL::Semantic::IsFrontFace; break;
+				case 10: semantic = DXIL::Semantic::SampleIndex; break;
+				case 64: semantic = DXIL::Semantic::Target; break;
+				case 65: semantic = DXIL::Semantic::Depth; break;
+				case 66: semantic = DXIL::Semantic::Coverage; break;
+				case 67: semantic = DXIL::Semantic::DepthGreaterEqual; break;
+				case 68: semantic = DXIL::Semantic::DepthLessEqual; break;
+				case 69: semantic = DXIL::Semantic::StencilRef; break;
+				default:
+					return refuse("a drawing shader's list names a system value this door does not carry",
+					              e.name + " (" + std::to_string(e.system_value) + ")");
+				}
+				DXIL::ComponentType type;
+				switch (e.component_type)
+				{
+				case 1: type = DXIL::ComponentType::U32; break;
+				case 2: type = DXIL::ComponentType::I32; break;
+				case 3: type = DXIL::ComponentType::F32; break;
+				default:
+					return refuse("a drawing shader's list names a component type this door does not carry",
+					              e.name + " (" + std::to_string(e.component_type) + ")");
+				}
+				unsigned first = 0, count = 0;
+				while (first < 4 && !(e.mask & (1u << first)))
+					first++;
+				while (first + count < 4 && (e.mask & (1u << (first + count))))
+					count++;
+				if (!count)
+					return refuse("a drawing shader's list has an element with no component", e.name);
+				DXIL::InterpolationMode mode = DXIL::InterpolationMode::Undefined;
+				if (in.stage == 0 && !output)
+				{
+					mode = e.system_value == 1 ? DXIL::InterpolationMode::LinearNoperspective
+					       : type == DXIL::ComponentType::F32 ? DXIL::InterpolationMode::Linear
+					                                          : DXIL::InterpolationMode::Constant;
+					for (auto &p : psv)
+						if (p.name == e.name && !p.indexes.empty() && p.indexes[0] == e.index && p.interpolation &&
+						    p.interpolation < uint8_t(DXIL::InterpolationMode::Invalid))
+							mode = DXIL::InterpolationMode(p.interpolation);
+				}
+				signatures[output].push_back(node({ meta_u(uint32_t(i)), meta_s(e.name.c_str()),
+				                                    meta_u(uint32_t(type)), meta_u(uint32_t(semantic)),
+				                                    e.index ? (MDOperand *)node({ meta_u(e.index) }) : meta_null(),
+				                                    meta_u(uint32_t(mode)), meta_u(1), meta_u(count),
+				                                    meta_u(e.shader_register), meta_u(first), meta_null() }));
+			}
+		}
+	}
 	named("dx.entryPoints", node({ ctx.construct<ConstantAsMetadata>(&mod, func), meta_s("main"),
-	                               node({ meta_null(), meta_null(), meta_null() }), meta_null(), node(props) }));
+	                               node({ list(signatures[0]), list(signatures[1]), meta_null() }), meta_null(),
+	                               node(props) }));
 	named("llvm.ident", node({ meta_s("xbox door") }));
-	named("dx.shaderModel", node({ meta_s("cs"), meta_u(6), meta_u(0) }));
+	named("dx.shaderModel", node({ meta_s(!drawing ? "cs" : in.stage == 1 ? "vs" : "ps"), meta_u(6), meta_u(0) }));
 	named("dx.resources", node({ list(srv_nodes), list(uav_nodes), list(cbv_nodes), list(sampler_nodes) }));
 	return true;
 }
 
 bool Door::translate()
 {
-	if (in.has_stage && (in.stage == 0 || in.stage == 1))
+	drawing = in.has_stage && (in.stage == 0 || in.stage == 1);
+	if (drawing)
 	{
-		// A drawing stage: its input is read (the stage and the lists of inputs and outputs the program wrote);
-		// writing it in the card's words is not yet built.
+		// A drawing stage: its lists of inputs and outputs, as the program wrote them, are its signatures.
 		std::string lists = std::to_string(in.inputs.elements.size()) + " input(s), " +
 		                    std::to_string(in.outputs.elements.size()) + " output(s)";
 		if (in.has_psv_elements)
@@ -5956,18 +6165,30 @@ bool Door::translate()
 			         std::to_string(in.psv_outputs.size());
 		if (!in.signature_reason.empty())
 			lists += "; " + in.signature_reason;
-		return refuse(in.stage == 1 ? "a vertex shader: drawing stages not yet" : "a pixel shader: drawing stages not yet",
-		              lists);
+		if (!in.has_inputs || !in.has_outputs)
+			return refuse("a drawing shader whose lists of inputs and outputs could not be read", lists);
+		for (auto &e : in.outputs.elements)
+			if (e.system_value == 0 &&
+			    std::find(param_registers.begin(), param_registers.end(), e.shader_register) == param_registers.end())
+				param_registers.push_back(e.shader_register);
+		std::sort(param_registers.begin(), param_registers.end());
 	}
-	if (!in.has_stage || in.stage != 5)
-		return refuse("not a calculating shader");
-	if (!in.has_threads || !in.threads[0] || !in.threads[1] || !in.threads[2])
-		return refuse("the shader does not declare the size of its thread group");
-	threads[0] = in.threads[0];
-	threads[1] = in.threads[1];
-	threads[2] = in.threads[2];
+	else
+	{
+		if (!in.has_stage || in.stage != 5)
+			return refuse("not a calculating shader");
+		if (!in.has_threads || !in.threads[0] || !in.threads[1] || !in.threads[2])
+			return refuse("the shader does not declare the size of its thread group");
+		threads[0] = in.threads[0];
+		threads[1] = in.threads[1];
+		threads[2] = in.threads[2];
+	}
 	if (!build_blocks() || !decide_wave())
 		return false;
+	if (drawing && wave)
+		// How many lanes a drawing stage runs with cannot be told to the PC yet (the next pieces); a program whose
+		// lane masks count on it waits.
+		return refuse("a drawing shader whose lane masks count on its wave's lane count: not yet");
 
 	// What the program does as a whole: whether it writes its lane mask, whether it uses the group's memory, and
 	// which vector registers it touches (the next one too: the second half of a 64-bit value).
@@ -5999,7 +6220,7 @@ bool Door::translate()
 	}
 	max_vgpr = top_vgpr ? std::min(top_vgpr, 256u) - 1 : 0;
 
-	if (!find_inputs() || !read_setup_words() || !check_inputs())
+	if (!find_inputs() || !(drawing ? read_drawing_setup() : read_setup_words()) || !check_inputs())
 		return false;
 	if (uses_lds)
 	{

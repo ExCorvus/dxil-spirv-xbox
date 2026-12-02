@@ -991,26 +991,42 @@ int main(int argc, char **argv)
 	both_forms.code.insert(both_forms.code.begin(), { 0xBE800000u | (126u << 16) | (3u << 8) | 126u,
 	                                                  0xBE800000u | (126u << 16) | (4u << 8) | 126u });
 
-	// Drawing stages (D1 of workbench/FLOW-DRAWING-SHADERS-TO-THE-DRIVER.md in the weave's repository): a vertex shader
-	// and a pixel shader with their lists ('ISG1', 'OSG1' and 'PSV0's elements). The door reads the stage and the
-	// lists and says "not yet" (writing them in the card's words comes with the next pieces); its line names the lists.
+	// Drawing stages (D1, D2 of workbench/FLOW-DRAWING-SHADERS-TO-THE-DRIVER.md in the weave's repository), each with
+	// its lists ('ISG1', 'OSG1' and 'PSV0's elements): a vertex shader that exports a fixed position and a parameter,
+	// a pixel shader that exports a fixed colour, both made; a vertex shader that reads a vector register at its start
+	// (the vertex's own values come with the next pieces): not yet.
 	Shader drawing_vertex = {
-		"door_drawing_vertex_lists_read",
-		{ 0xBF810000u },  // s_endpgm
-		{}, {}, { 0, 0, 0 }, 0, 0, 0, false, false, 1,
-		{ { "POSITION", 0, 0, 3, 0, 0xF, 0 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 0 } },
+		"door_drawing_vertex_position",
+		{
+			0x7E0002F2u,               // v_mov_b32 v0, 1.0
+			0x7E020280u,               // v_mov_b32 v1, 0
+			0xF8000203u, 0x00000001u,  // exp param0 v1, v0 (x, y)
+			0xF80008CFu, 0x00010100u,  // exp pos0 v0, v1, v1, v0 done
+			0xBF810000u,               // s_endpgm
+		},
+		{}, {}, { 0, 0, 0 }, 0, 0, 0, false, true, 1,
+		{ { "POSITION", 0, 0, 3, 0, 0xF, 0 } },
 		{ { "SV_Position", 0, 1, 3, 0, 0xF, 0 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 0 } },
 	};
 	Shader drawing_pixel = {
-		"door_drawing_pixel_lists_read",
-		{ 0xBF810000u },  // s_endpgm
-		{}, {}, { 0, 0, 0 }, 0, 0, 0, false, false, 0,
+		"door_drawing_pixel_colour",
+		{
+			0x7E0002F2u,               // v_mov_b32 v0, 1.0
+			0x7E020280u,               // v_mov_b32 v1, 0
+			0xF800180Fu, 0x00010100u,  // exp mrt0 v0, v1, v1, v0 done vm
+			0xBF810000u,               // s_endpgm
+		},
+		{}, {}, { 0, 0, 0 }, 0, 0, 0, false, true, 0,
 		{ { "SV_Position", 0, 1, 3, 0, 0xF, 4 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 2 } },
 		{ { "SV_Target", 0, 64, 3, 0, 0xF, 0 } },
 	};
+	Shader drawing_vertex_reads_start = drawing_vertex;
+	drawing_vertex_reads_start.name = "door_drawing_vertex_reads_start_not_yet";
+	drawing_vertex_reads_start.code[0] = 0x7E000304u;  // v_mov_b32 v0, v4 (an input the vertex brings: not yet)
+	drawing_vertex_reads_start.expect_made = false;
 
 	int failures = 0;
-	for (const Shader *s : { &drawing_vertex, &drawing_pixel, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
+	for (const Shader *s : { &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
