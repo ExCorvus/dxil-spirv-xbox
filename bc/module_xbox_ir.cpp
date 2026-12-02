@@ -4865,8 +4865,12 @@ bool Door::emit_mubuf(const MInst &ins, bool typed_format, uint32_t)
 			vals[i] = i < n ? as_f(rv(vdata + i)) : cf(0.0f);
 		BasicBlock *cont = nullptr;
 		guard_begin(&cont);
+		// The mask names all four values: a typed store is written as one vector of four, and the writer of the
+		// card's shader takes as many values as the mask names but builds the vector from four. With fewer named,
+		// the rest were never set and the shader named values that do not exist (port start of 2026-12-02 22:49: the
+		// graphics driver's compiler fell over such a shader). The values the instruction does not carry are 0.
 		dx(DXIL::Op::BufferStore, t_void(), t_f32(),
-		   { h, index, undef_i, vals[0], vals[1], vals[2], vals[3], c32((1u << n) - 1) });
+		   { h, index, undef_i, vals[0], vals[1], vals[2], vals[3], c32(0xf) });
 		guard_end(cont);
 		return true;
 	}
