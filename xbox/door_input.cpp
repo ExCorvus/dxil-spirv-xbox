@@ -45,6 +45,96 @@ DoorInput refuse(DoorInput in, const std::string& reason) {
     return in;
 }
 
+// The elements 'PSV0' lists after its resources (public layout, DirectXShaderCompiler's
+// DxilPipelineStateValidation.h): the resource count and, when it is not zero, the record size and the records;
+// then the string table (its size, its bytes), the semantic index table (its count, its 32-bit entries), and,
+// when the runtime information names any element, the element size and the input, output and patch-constant or
+// primitive elements, in that order. An element (16 bytes at least): the name's offset in the string table, the
+// offset of its first semantic index in the index table, its rows, its first row, its columns (bits 0-3) and
+// first column (bits 4-5), its semantic kind, its component type, its interpolation mode, its dynamic mask and
+// stream. Anything that does not fit leaves the elements unread and says so in signature_reason.
+void read_psv_elements(DoorInput& in, const std::uint8_t* part, std::size_t size, std::uint32_t info,
+                       std::uint32_t inputs, std::uint32_t outputs, std::uint32_t patch) {
+    const auto fail = [&in](const std::string& why) {
+        in.psv_inputs.clear();
+        in.psv_outputs.clear();
+        in.psv_patch_or_primitive.clear();
+        if (in.signature_reason.empty()) {
+            in.signature_reason = "its 'PSV0' elements could not be read: " + why;
+        }
+    };
+    std::uint64_t at = 4ull + info;
+    if (at + 4 > size) {
+        return fail("no resource count after the runtime information");
+    }
+    const std::uint64_t resources = dword(part + at);
+    at += 4;
+    if (resources) {
+        if (at + 4 > size) {
+            return fail("no resource record size");
+        }
+        const std::uint64_t record = dword(part + at);
+        at += 4 + resources * record;
+    }
+    if (at + 4 > size) {
+        return fail("no string table size");
+    }
+    const std::uint64_t strings_bytes = dword(part + at);
+    const std::uint64_t strings_at = at + 4;
+    at = strings_at + strings_bytes;
+    if (at + 4 > size) {
+        return fail("the string table runs past the part");
+    }
+    const std::uint64_t index_count = dword(part + at);
+    const std::uint64_t indexes_at = at + 4;
+    at = indexes_at + 4 * index_count;
+    if (at > size) {
+        return fail("the semantic index table runs past the part");
+    }
+    const std::uint64_t total = std::uint64_t(inputs) + outputs + patch;
+    if (!total) {
+        in.has_psv_elements = true;
+        return;
+    }
+    if (at + 4 > size) {
+        return fail("no element size");
+    }
+    const std::uint64_t element = dword(part + at);
+    at += 4;
+    if (element < 16 || at + total * element > size) {
+        return fail("the elements do not fit in the part (" + std::to_string(element) + " bytes each)");
+    }
+    for (std::uint64_t i = 0; i < total; ++i) {
+        const std::uint8_t* e = part + at + i * element;
+        DoorInput::PsvElement out;
+        const std::uint64_t name_at = dword(e);
+        const std::uint64_t index_at = dword(e + 4);
+        out.rows = e[8];
+        out.start_row = e[9];
+        out.columns = e[10] & 0xF;
+        out.start_column = (e[10] >> 4) & 0x3;
+        out.kind = e[11];
+        out.component_type = e[12];
+        out.interpolation = e[13];
+        out.dynamic_mask_and_stream = e[14];
+        if (name_at >= strings_bytes) {
+            return fail("an element's name lies outside the string table");
+        }
+        for (std::uint64_t c = strings_at + name_at; c < strings_at + strings_bytes && part[c]; ++c) {
+            out.name.push_back(static_cast<char>(part[c]));
+        }
+        if (index_at + out.rows > index_count) {
+            return fail("an element's semantic indexes lie outside the index table");
+        }
+        for (std::uint32_t r = 0; r < out.rows; ++r) {
+            out.indexes.push_back(dword(part + indexes_at + 4 * (index_at + r)));
+        }
+        (i < inputs ? in.psv_inputs : i < std::uint64_t(inputs) + outputs ? in.psv_outputs : in.psv_patch_or_primitive)
+            .push_back(std::move(out));
+    }
+    in.has_psv_elements = true;
+}
+
 } // namespace
 
 bool is_machine_code_blob(const void* bitcode, std::size_t size) {
@@ -88,7 +178,36 @@ DoorInput read_door_input(const std::uint8_t* data, std::size_t size) {
             in.threads[1] = dword(p + 40);
             in.threads[2] = dword(p + 44);
         }
+        if (info >= 36) {
+            read_psv_elements(in, part, chunk.size, info, p[28], p[29], p[30]);
+        }
         break;
+    }
+
+    // The signature parts.
+    for (const ShaderChunk& chunk : container.chunks) {
+        char name[5] = {};
+        std::memcpy(name, &chunk.fourcc, 4);
+        const std::string tag(name);
+        const bool input = tag == "ISG1" || tag == "ISGN";
+        const bool output = tag == "OSG1" || tag == "OSGN" || tag == "OSG5";
+        if (!input && !output) {
+            continue;
+        }
+        Signature read = read_signature(name, data + chunk.offset + kChunkHeaderBytes, chunk.size);
+        if (!read.found) {
+            if (in.signature_reason.empty()) {
+                in.signature_reason = "its '" + tag + "' part could not be read: " + read.reason;
+            }
+            continue;
+        }
+        if (input) {
+            in.has_inputs = true;
+            in.inputs = std::move(read);
+        } else {
+            in.has_outputs = true;
+            in.outputs = std::move(read);
+        }
     }
 
     PackedProgram packed = read_packed_program(data, size);
@@ -120,7 +239,11 @@ DoorInput read_door_input(const std::uint8_t* data, std::size_t size) {
         return refuse(in, "the module's tables hold an entry of a kind not read yet: " + in.tables.not_understood);
     }
 
-    const ShaderStage stage = in.has_stage && in.stage == 5 ? ShaderStage::kCompute : ShaderStage::kUnknown;
+    const ShaderStage stage = !in.has_stage    ? ShaderStage::kUnknown
+                              : in.stage == 5 ? ShaderStage::kCompute
+                              : in.stage == 1 ? ShaderStage::kVertex
+                              : in.stage == 0 ? ShaderStage::kPixel
+                                              : ShaderStage::kUnknown;
     in.shader = decode_program(in.module.data() + in.program.code_offset, in.program.code_bytes,
                                in.program.program_bytes, stage);
     if (!in.shader.ok) {

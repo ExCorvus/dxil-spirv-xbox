@@ -5945,6 +5945,20 @@ bool Door::emit_metadata()
 
 bool Door::translate()
 {
+	if (in.has_stage && (in.stage == 0 || in.stage == 1))
+	{
+		// A drawing stage: its input is read (the stage and the lists of inputs and outputs the program wrote);
+		// writing it in the card's words is not yet built.
+		std::string lists = std::to_string(in.inputs.elements.size()) + " input(s), " +
+		                    std::to_string(in.outputs.elements.size()) + " output(s)";
+		if (in.has_psv_elements)
+			lists += "; 'PSV0' names " + std::to_string(in.psv_inputs.size()) + " and " +
+			         std::to_string(in.psv_outputs.size());
+		if (!in.signature_reason.empty())
+			lists += "; " + in.signature_reason;
+		return refuse(in.stage == 1 ? "a vertex shader: drawing stages not yet" : "a pixel shader: drawing stages not yet",
+		              lists);
+	}
 	if (!in.has_stage || in.stage != 5)
 		return refuse("not a calculating shader");
 	if (!in.has_threads || !in.threads[0] || !in.threads[1] || !in.threads[2])

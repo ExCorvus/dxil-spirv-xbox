@@ -188,7 +188,43 @@ struct Shader
 	uint32_t lds_used;             // the group memory the record says the shader uses
 	bool setup_mismatch;           // the setup words' thread counts differ from 'PSV0's
 	bool expect_made;
+	uint32_t stage = 5;            // 'PSV0's stage: 5 calculating, 1 vertex, 0 pixel
+	// A drawing stage's lists, as the program's containers carry them: 'ISG1' / 'OSG1' and 'PSV0's own elements.
+	struct Element
+	{
+		const char *name;
+		uint32_t index, system_value, component_type, shader_register, mask, interpolation;
+	};
+	std::vector<Element> inputs = {}, outputs = {};
 };
+
+// A signature part ('ISG1' / 'OSG1'): the count, the number 8, eight words per element (stream, name offset, index,
+// system value, component type, register, mask word, minimum precision), then the names.
+Bytes signature_part(const std::vector<Shader::Element> &elements)
+{
+	Bytes b;
+	put32(b, uint32_t(elements.size()));
+	put32(b, 8);
+	const size_t records = b.size();
+	for (size_t i = 0; i < elements.size(); i++)
+		for (int w = 0; w < 8; w++)
+			put32(b, 0);
+	for (size_t i = 0; i < elements.size(); i++)
+	{
+		const Shader::Element &e = elements[i];
+		const size_t at = records + 32 * i;
+		set32(b, at + 4, uint32_t(b.size()));
+		set32(b, at + 8, e.index);
+		set32(b, at + 12, e.system_value);
+		set32(b, at + 16, e.component_type);
+		set32(b, at + 20, e.shader_register);
+		set32(b, at + 24, e.mask | (e.mask << 8));
+		b.insert(b.end(), e.name, e.name + std::strlen(e.name) + 1);
+	}
+	while (b.size() % 4)
+		b.push_back(0);
+	return b;
+}
 
 Bytes container_of(const Shader &s)
 {
@@ -200,11 +236,48 @@ Bytes container_of(const Shader &s)
 		put32(psv, 0);
 	set32(psv, 4 + 16, s.lanes);
 	set32(psv, 4 + 20, s.lanes);
-	psv[4 + 24] = 5;
+	psv[4 + 24] = uint8_t(s.stage);
 	set32(psv, 4 + 36, s.threads[0]);
 	set32(psv, 4 + 40, s.threads[1]);
 	set32(psv, 4 + 44, s.threads[2]);
 	put32(psv, 0);  // no resource records
+	if (s.stage != 5)
+	{
+		// The elements after the resources: the string table, the semantic index table, the element size, the
+		// elements (16 bytes: name offset, index offset, rows, first row, columns, kind, component type,
+		// interpolation mode, dynamic mask and stream, reserved).
+		psv[4 + 28] = uint8_t(s.inputs.size());
+		psv[4 + 29] = uint8_t(s.outputs.size());
+		Bytes strings, elements;
+		std::vector<uint32_t> indexes;
+		auto add = [&](const Shader::Element &e, uint8_t row) {
+			put32(elements, uint32_t(strings.size()));
+			put32(elements, uint32_t(indexes.size()));
+			elements.push_back(1);
+			elements.push_back(row);
+			elements.push_back(4);
+			elements.push_back(uint8_t(e.system_value == 1 ? 3 : e.system_value == 64 ? 16 : 0));
+			elements.push_back(uint8_t(e.component_type == 3 ? 9 : 0));
+			elements.push_back(uint8_t(e.interpolation));
+			elements.push_back(uint8_t(e.mask));
+			elements.push_back(0);
+			strings.insert(strings.end(), e.name, e.name + std::strlen(e.name) + 1);
+			indexes.push_back(e.index);
+		};
+		for (const auto &e : s.inputs)
+			add(e, uint8_t(e.shader_register));
+		for (const auto &e : s.outputs)
+			add(e, uint8_t(e.shader_register));
+		while (strings.size() % 4)
+			strings.push_back(0);
+		put32(psv, uint32_t(strings.size()));
+		psv.insert(psv.end(), strings.begin(), strings.end());
+		put32(psv, uint32_t(indexes.size()));
+		for (uint32_t i : indexes)
+			put32(psv, i);
+		put32(psv, 16);
+		psv.insert(psv.end(), elements.begin(), elements.end());
+	}
 
 	// 'DXIL': program header, directory, the entries' bytes, then "NOBC" where the bitcode offset points.
 	Setup setup = { s.rsrc2, { s.threads[0] + (s.setup_mismatch ? 1u : 0u), s.threads[1], s.threads[2] }, s.lds_used };
@@ -253,24 +326,32 @@ Bytes container_of(const Shader &s)
 	put_tag(part, "NOBC");
 	set32(part, 4, uint32_t(part.size() / 4));
 
+	std::vector<std::pair<const char *, Bytes>> chunks;
+	if (s.stage != 5)
+	{
+		chunks.emplace_back("ISG1", signature_part(s.inputs));
+		chunks.emplace_back("OSG1", signature_part(s.outputs));
+	}
+	chunks.emplace_back("PSV0", psv);
+	chunks.emplace_back("DXIL", part);
+
 	Bytes c;
 	put_tag(c, "DXBC");
 	for (int i = 0; i < 16; i++)
 		c.push_back(0);
 	put32(c, 1);
 	put32(c, 0);
-	put32(c, 2);
+	put32(c, uint32_t(chunks.size()));
 	const size_t table = c.size();
-	put32(c, 0);
-	put32(c, 0);
-	set32(c, table, uint32_t(c.size()));
-	put_tag(c, "PSV0");
-	put32(c, uint32_t(psv.size()));
-	c.insert(c.end(), psv.begin(), psv.end());
-	set32(c, table + 4, uint32_t(c.size()));
-	put_tag(c, "DXIL");
-	put32(c, uint32_t(part.size()));
-	c.insert(c.end(), part.begin(), part.end());
+	for (size_t i = 0; i < chunks.size(); i++)
+		put32(c, 0);
+	for (size_t i = 0; i < chunks.size(); i++)
+	{
+		set32(c, table + 4 * i, uint32_t(c.size()));
+		put_tag(c, chunks[i].first);
+		put32(c, uint32_t(chunks[i].second.size()));
+		c.insert(c.end(), chunks[i].second.begin(), chunks[i].second.end());
+	}
 	set32(c, 0x18, uint32_t(c.size()));
 	return c;
 }
@@ -910,8 +991,26 @@ int main(int argc, char **argv)
 	both_forms.code.insert(both_forms.code.begin(), { 0xBE800000u | (126u << 16) | (3u << 8) | 126u,
 	                                                  0xBE800000u | (126u << 16) | (4u << 8) | 126u });
 
+	// Drawing stages (D1 of workbench/FLOW-DRAWING-SHADERS-TO-THE-DRIVER.md in the weave's repository): a vertex shader
+	// and a pixel shader with their lists ('ISG1', 'OSG1' and 'PSV0's elements). The door reads the stage and the
+	// lists and says "not yet" (writing them in the card's words comes with the next pieces); its line names the lists.
+	Shader drawing_vertex = {
+		"door_drawing_vertex_lists_read",
+		{ 0xBF810000u },  // s_endpgm
+		{}, {}, { 0, 0, 0 }, 0, 0, 0, false, false, 1,
+		{ { "POSITION", 0, 0, 3, 0, 0xF, 0 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 0 } },
+		{ { "SV_Position", 0, 1, 3, 0, 0xF, 0 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 0 } },
+	};
+	Shader drawing_pixel = {
+		"door_drawing_pixel_lists_read",
+		{ 0xBF810000u },  // s_endpgm
+		{}, {}, { 0, 0, 0 }, 0, 0, 0, false, false, 0,
+		{ { "SV_Position", 0, 1, 3, 0, 0xF, 4 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 2 } },
+		{ { "SV_Target", 0, 64, 3, 0, 0xF, 0 } },
+	};
+
 	int failures = 0;
-	for (const Shader *s : { &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
+	for (const Shader *s : { &drawing_vertex, &drawing_pixel, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
