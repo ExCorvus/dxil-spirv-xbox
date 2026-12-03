@@ -1252,6 +1252,20 @@ int main(int argc, char **argv)
 	                                               0xBE920480u,                 // s_mov_b64 s[18:19], 0
 	                                               0x8812FF12u, 0x08500000u }); // s_or_b32 s18, s18, 0x08500000
 	drawing_pixel_code_sampler_built.expect_made = true;
+	// The same sampler put together before a branch, and sampled in the block both ways meet in (the way the
+	// program's first calculating shaders hold it at 12 s): made, the words being the same on both ways.
+	Shader drawing_pixel_code_sampler_branch = drawing_pixel_code_sampler_built;
+	drawing_pixel_code_sampler_branch.name = "door_pixel_sampler_built_before_a_branch";
+	drawing_pixel_code_sampler_branch.code.insert(drawing_pixel_code_sampler_branch.code.begin() + 10,
+	                                              { 0xBF068003u,     // s_cmp_eq_u32 s3, 0
+	                                                0xBF850001u,     // s_cbranch_scc1 past the next instruction
+	                                                0xBF800000u });  // s_nop 0
+	drawing_pixel_code_sampler_branch.expect_made = true;
+	// The same, with one way writing s16 again with another value: the sampler differs between the ways, not made.
+	Shader drawing_pixel_code_sampler_ways_differ = drawing_pixel_code_sampler_branch;
+	drawing_pixel_code_sampler_ways_differ.name = "door_refused_pixel_sampler_differs_between_ways";
+	drawing_pixel_code_sampler_ways_differ.code[12] = 0xB0100090u;  // s_movk_i32 s16, 0x90 on the way not branched
+	drawing_pixel_code_sampler_ways_differ.expect_made = false;
 	// A sampler built in the code that turns sRGB into linear itself (word 0 bit 20): not made, with that reason.
 	Shader drawing_pixel_code_sampler_degamma = drawing_pixel_code_sampler_linear;
 	drawing_pixel_code_sampler_degamma.name = "door_refused_pixel_sampler_built_in_the_code_degamma";
@@ -1269,7 +1283,7 @@ int main(int argc, char **argv)
 	sample_outside_pixel.expect_made = false;
 
 	int failures = 0;
-	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_built, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_built, &drawing_pixel_code_sampler_branch, &drawing_pixel_code_sampler_ways_differ, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
