@@ -1252,6 +1252,22 @@ int main(int argc, char **argv)
 	                                               0xBE920480u,                 // s_mov_b64 s[18:19], 0
 	                                               0x8812FF12u, 0x08500000u }); // s_or_b32 s18, s18, 0x08500000
 	drawing_pixel_code_sampler_built.expect_made = true;
+	// The same sampler with words 2 and 3 written by one 64-bit move of a literal word (the form the program's own
+	// shaders use, measured 2026-11-29): the literal is word 2, word 3 is 0 (its top bit is clear): made.
+	Shader drawing_pixel_code_sampler_literal64 = drawing_pixel_sample;
+	drawing_pixel_code_sampler_literal64.name = "door_pixel_sampler_built_with_a_64_bit_literal_move";
+	drawing_pixel_code_sampler_literal64.code.erase(drawing_pixel_code_sampler_literal64.code.begin() + 3,
+	                                                drawing_pixel_code_sampler_literal64.code.begin() + 5);
+	drawing_pixel_code_sampler_literal64.code.insert(drawing_pixel_code_sampler_literal64.code.begin() + 3,
+	                                                 { 0xB0100092u,                 // s_movk_i32 s16, 0x92
+	                                                   0xBE9103FFu, 0x00FFF000u,    // s_mov_b32 s17, 0x00fff000
+	                                                   0xBE9204FFu, 0x08500000u }); // s_mov_b64 s[18:19], 0x08500000
+	drawing_pixel_code_sampler_literal64.expect_made = true;
+	// The same with the literal's top bit set (its upper half not settled yet): not made.
+	Shader drawing_pixel_code_sampler_literal64_top = drawing_pixel_code_sampler_literal64;
+	drawing_pixel_code_sampler_literal64_top.name = "door_refused_pixel_sampler_64_bit_literal_top_bit_set";
+	drawing_pixel_code_sampler_literal64_top.code[7] = 0x88500000u;
+	drawing_pixel_code_sampler_literal64_top.expect_made = false;
 	// The same sampler put together before a branch, and sampled in the block both ways meet in (the way the
 	// program's first calculating shaders hold it at 12 s): made, the words being the same on both ways.
 	Shader drawing_pixel_code_sampler_branch = drawing_pixel_code_sampler_built;
@@ -1283,7 +1299,7 @@ int main(int argc, char **argv)
 	sample_outside_pixel.expect_made = false;
 
 	int failures = 0;
-	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_built, &drawing_pixel_code_sampler_branch, &drawing_pixel_code_sampler_ways_differ, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_built, &drawing_pixel_code_sampler_literal64, &drawing_pixel_code_sampler_literal64_top, &drawing_pixel_code_sampler_branch,&drawing_pixel_code_sampler_ways_differ, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
