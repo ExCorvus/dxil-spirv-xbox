@@ -2680,6 +2680,34 @@ bool Door::check_inputs()
 				said++;
 				break;
 			}
+			// Whether any instruction of the program writes it, as the door counts writes: the first in the code's
+			// order, or none at all.
+			bool written = false;
+			for (auto &ins : code())
+			{
+				std::array<bool, 128> rs{}, ws{};
+				std::array<bool, 256> rv{}, wv{};
+				register_use(ins, rs, ws, rv, wv);
+				if (!ws[r])
+					continue;
+				char one[128];
+				snprintf(one, sizeof(one), ", first written by %s at 0x%x", ins.name ? ins.name : isa_format_name(ins.format),
+				         unsigned(ins.pc));
+				uses += one;
+				written = true;
+				break;
+			}
+			if (!written)
+				uses += ", written by no instruction of the program";
+		}
+		if (!drawing)
+		{
+			char one[160];
+			snprintf(one, sizeof(one),
+			         "; setup word %08x: %u user registers, group number in s%d s%d s%d, wave count in s%d, scratch in s%d "
+			         "(-1: not given)",
+			         unsigned(rsrc2), unsigned(user_sgprs), tgid_reg[0], tgid_reg[1], tgid_reg[2], tg_size_reg, scratch_reg);
+			uses += one;
 		}
 		if (drawing && in.stage == 0)
 		{
@@ -4464,7 +4492,49 @@ struct DppRead
 bool Door::emit_vop(const MInst &ins)
 {
 	if (ins.format == WalkFormat::kVop3p)
-		return refuse_at(ins, "a packed 16-bit vector operation");
+	{
+		// The three mix multiply-adds (LLVM's public description of this generation, VOP3PInstructions.td:
+		// 0x20 v_fma_mix_f32, 0x21 v_fma_mixlo_f16, 0x22 v_fma_mixhi_f16): a * b + c in 32-bit float, each source
+		// either a 32-bit float or, when its op_sel_hi bit is set, a 16-bit float taken from the low half or (its
+		// op_sel bit) the high half and widened. In these instructions neg_hi is "absolute" and neg_lo "negate",
+		// the negate applied last. The result is a 32-bit float (0x20), or narrowed to 16 bits into the low
+		// (0x21) or the high (0x22) half of the destination, whose other half is kept.
+		if (ins.opcode < 0x20 || ins.opcode > 0x22)
+			return refuse_at(ins, "a packed 16-bit vector operation");
+		const unsigned sel = ins.vop3.op_sel & 7u;
+		const unsigned sel_hi = (ins.vop3.omod_or_opsel_hi & 3u) | ((ins.vop3.op_sel & 8u) ? 4u : 0u);
+		Value *f[3];
+		for (unsigned i = 0; i < 3; i++)
+		{
+			Value *w = src(ins.src[i]);
+			if (!w)
+				return false;
+			Value *v;
+			if (sel_hi & (1u << i))
+				v = dx(DXIL::Op::LegacyF16ToF32, t_f32(), nullptr,
+				       { (sel & (1u << i)) ? lshr(w, c32(16)) : band(w, c32(0xffff)) });
+			else
+				v = as_f(w);
+			if (ins.vop3.abs_or_neg_hi & (1u << i))
+				v = dx(DXIL::Op::FAbs, t_f32(), t_f32(), { v });
+			if (ins.vop3.neg & (1u << i))
+				v = emit(ctx.construct<UnaryOperator>(UnaryOperator::UnaryOps::FNeg, v));
+			f[i] = v;
+		}
+		Value *r = dx(DXIL::Op::Fma, t_f32(), t_f32(), { f[0], f[1], f[2] });
+		if (ins.vop3.clamp)
+			r = dx(DXIL::Op::Saturate, t_f32(), t_f32(), { r });
+		const unsigned d = ins.dst.index;
+		if (ins.opcode == 0x20)
+		{
+			wv(d, as_i(r));
+			return true;
+		}
+		Value *h = band(dx(DXIL::Op::LegacyF32ToF16, t_i32(), nullptr, { r }), c32(0xffff));
+		Value *old = rv(d);
+		wv(d, ins.opcode == 0x22 ? bor(band(old, c32(0xffff)), shl(h, c32(16))) : bor(band(old, c32(0xffff0000u)), h));
+		return true;
+	}
 
 	unsigned op3 = ins.format == WalkFormat::kVop1 ? 0x180 + ins.opcode :
 	               ins.format == WalkFormat::kVop2 ? 0x100 + ins.opcode :
