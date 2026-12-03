@@ -1121,8 +1121,45 @@ int main(int argc, char **argv)
 	drawing_pixel_no_attribute.code[1] = vintrp(1, 2, 1, 0, 1);
 	drawing_pixel_no_attribute.expect_made = false;
 
+	// A pixel shader's outputs, the rest (D7): a colour exported in the compressed form (two 16-bit floats in each
+	// register), made; a depth exported beside the colour, made; a stencil value beside the depth, not yet; an export
+	// naming the live pixels after the shader has taken lanes out of its mask, not yet (the lane count, D10);
+	// a colour output that is not float, not yet.
+	Shader drawing_pixel_compressed = drawing_pixel;
+	drawing_pixel_compressed.name = "door_drawing_pixel_colour_compressed";
+	drawing_pixel_compressed.code = {
+		0x7E0002FFu, 0x3C003C00u,  // v_mov_b32 v0, 0x3c003c00 (1.0 and 1.0 as 16-bit floats)
+		0xF8001C0Fu, 0x00000000u,  // exp mrt0 v0, v0 compr done vm
+		0xBF810000u,               // s_endpgm
+	};
+	Shader drawing_pixel_depth = drawing_pixel;
+	drawing_pixel_depth.name = "door_drawing_pixel_depth";
+	drawing_pixel_depth.code = {
+		0x7E0002F2u,               // v_mov_b32 v0, 1.0
+		0x7E020280u,               // v_mov_b32 v1, 0
+		0xF8000081u, 0x00000001u,  // exp mrtz v1 (the depth)
+		0xF800180Fu, 0x00010100u,  // exp mrt0 v0, v1, v1, v0 done vm
+		0xBF810000u,               // s_endpgm
+	};
+	drawing_pixel_depth.outputs = { { "SV_Target", 0, 64, 3, 0, 0xF, 0 }, { "SV_Depth", 0, 65, 3, 1, 0x1, 0 } };
+	Shader drawing_pixel_stencil = drawing_pixel_depth;
+	drawing_pixel_stencil.name = "door_drawing_pixel_stencil_not_yet";
+	drawing_pixel_stencil.code[2] = 0xF8000083u;  // exp mrtz v1, v0 (depth and stencil)
+	drawing_pixel_stencil.expect_made = false;
+	Shader drawing_pixel_thrown = drawing_pixel;
+	drawing_pixel_thrown.name = "door_drawing_pixel_lane_mask_changed_not_yet";
+	// Not made yet: a drawing shader that changes its lane mask counts on its wave's lane count, which cannot be told
+	// to the PC for these stages yet (piece D10). The throwing away at the export is written and waits for that.
+	drawing_pixel_thrown.expect_made = false;
+	drawing_pixel_thrown.code.insert(drawing_pixel_thrown.code.begin() + 2,
+	                                 0xBE800000u | (126u << 16) | (3u << 8) | 128u);  // s_mov_b32 exec_lo, 0
+	Shader drawing_pixel_integer = drawing_pixel;
+	drawing_pixel_integer.name = "door_drawing_pixel_integer_colour_not_yet";
+	drawing_pixel_integer.outputs = { { "SV_Target", 0, 64, 1, 0, 0xF, 0 } };
+	drawing_pixel_integer.expect_made = false;
+
 	int failures = 0;
-	for (const Shader *s : { &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,

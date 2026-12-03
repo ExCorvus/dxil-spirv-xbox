@@ -3264,6 +3264,8 @@ bool Door::output_element(const MInst &ins, unsigned channel, unsigned *id, unsi
 		bool match = false;
 		if (in.stage == 0 && tgt <= 7)
 			match = e.system_value == 64 && e.index == tgt;
+		else if (in.stage == 0 && tgt == 8)
+			match = channel == 0 && (e.system_value == 65 || e.system_value == 67 || e.system_value == 68);
 		else if (in.stage == 1 && tgt == 12)
 			match = e.system_value == 1;
 		else if (in.stage == 1 && tgt >= 32 && tgt - 32 < param_registers.size())
@@ -3288,17 +3290,23 @@ bool Door::output_element(const MInst &ins, unsigned channel, unsigned *id, unsi
 // readings of the program's shaders). Not made, by name: a parameter past the list's registers when the list has
 // some; the further position slots (13 to 15: which of them carries the clip and cull distances, the point size,
 // the layer or the viewport is the chip's setup, and nothing read so far says it); the primitive export (20).
-// Not yet: the compressed form (two 16-bit values in a register), the depth, stencil and mask export (target 8),
-// and a pixel export that names the valid mask while the program changes its lane mask (the next pieces).
+// A pixel shader's export (D7): a colour in the compressed form carries two 16-bit floats in each register,
+// components 0 and 1 in the first, 2 and 3 in the second (the weave's translator); the depth export's (target 8)
+// first channel is the depth, stored into the list's depth element; an export that names the valid mask throws the
+// pixel away where its lane is not live (dx.op.discard, which the graphics library turns into a pixel that stays
+// for its neighbours' sake; the weave's translator did the same). Not yet, by name: the depth export's other
+// channels (stencil, sample mask, coverage), its compressed form, a colour output that is not float (the colour
+// format setting is not known on this road), the compressed form outside a pixel shader's colours.
 bool Door::emit_exp(const MInst &ins)
 {
 	const uint32_t tgt = ins.exp.tgt;
 	if (tgt == 9)
 		return true;  // the null target: the export writes nothing
-	if (ins.exp.compr)
-		return refuse_at(ins, "a compressed export (two 16-bit values in a register): not yet");
-	if (in.stage == 0 && tgt == 8)
-		return refuse_at(ins, "an export of depth, stencil or sample mask: not yet");
+	if (ins.exp.compr && !(in.stage == 0 && tgt <= 7))
+		return refuse_at(ins, "a compressed export (two 16-bit values in a register) that is not a pixel shader's "
+		                      "colour: not yet");
+	if (in.stage == 0 && tgt == 8 && (ins.exp.en & 0xe))
+		return refuse_at(ins, "an export of stencil, sample mask or coverage beside the depth: not yet");
 	if (in.stage == 1 && tgt >= 13 && tgt <= 15)
 		return refuse_at(ins, "an export to a further position slot (clip or cull distances, point size, layer or "
 		                      "viewport: which slot carries which is not known): not yet");
@@ -3310,9 +3318,7 @@ bool Door::emit_exp(const MInst &ins)
 			return true;  // nothing but the position is declared: no output receives the parameter
 		return refuse_at(ins, "an export of a parameter the program's output list has no register for");
 	}
-	if (in.stage == 0 && ins.exp.vm && exec_dynamic)
-		return refuse_at(ins, "a pixel export naming the live pixels while the program changes its lane mask: not yet");
-	const bool known = (in.stage == 0 && tgt <= 7) || (in.stage == 1 && (tgt == 12 || tgt >= 32));
+	const bool known = (in.stage == 0 && tgt <= 8) || (in.stage == 1 && (tgt == 12 || tgt >= 32));
 	if (!known)
 		return refuse_at(ins, "an export to a target of a kind this door does not read");
 	struct Store
@@ -3324,12 +3330,14 @@ bool Door::emit_exp(const MInst &ins)
 	{
 		bool any = false;
 		for (auto &e : in.outputs.elements)
-			any = any || (in.stage == 0 ? (e.system_value == 64 && e.index == tgt)
+			any = any || (in.stage == 0 && tgt == 8 ? (e.system_value == 65 || e.system_value == 67 || e.system_value == 68)
+			              : in.stage == 0 ? (e.system_value == 64 && e.index == tgt)
 			              : tgt == 12 ? e.system_value == 1
 			                          : (e.system_value != 1 && e.shader_register == param_registers[tgt - 32]));
 		if (!any)
-			return refuse_at(ins, in.stage == 0 ? "an export of a colour the program's output list does not have"
-			                                    : "an export of a position the program's output list does not have");
+			return refuse_at(ins, in.stage == 0 && tgt == 8 ? "an export of a depth the program's output list does not have"
+			                      : in.stage == 0 ? "an export of a colour the program's output list does not have"
+			                                      : "an export of a position the program's output list does not have");
 	}
 	std::vector<Store> stores;
 	for (unsigned c = 0; c < 4; c++)
@@ -3340,6 +3348,15 @@ bool Door::emit_exp(const MInst &ins)
 		bool is_float = false;
 		if (!output_element(ins, c, &id, &col, &is_float))
 			continue;
+		if (in.stage == 0 && !is_float)
+			return refuse_at(ins, "an export to a colour or depth output that is not float: not yet");
+		if (ins.exp.compr)
+		{
+			Value *packed = rv(ins.exp.src[c / 2]);
+			Value *half = (c & 1) ? lshr(packed, c32(16)) : band(packed, c32(0xffff));
+			stores.push_back({ id, col, dx(DXIL::Op::LegacyF16ToF32, t_f32(), nullptr, { half }) });
+			continue;
+		}
 		Value *v = rv(ins.exp.src[c]);
 		stores.push_back({ id, col, is_float ? as_f(v) : v });
 	}
@@ -3348,6 +3365,9 @@ bool Door::emit_exp(const MInst &ins)
 	for (auto &s : stores)
 		dx(DXIL::Op::StoreOutput, t_void(), s.v->getType(), { c32(s.id), c32(0), c32(s.col), s.v });
 	guard_end(cont);
+	// The export names the live pixels: a pixel whose lane is not live here is thrown away.
+	if (in.stage == 0 && ins.exp.vm && exec_dynamic)
+		dx(DXIL::Op::Discard, t_void(), nullptr, { icmp(Instruction::ICMP_EQ, zext(active()), c32(0)) });
 	return true;
 }
 
