@@ -89,12 +89,15 @@ using MInst = xbox_door::Instruction;
 namespace
 {
 // What the door made and what it could not make yet, said in the log (dxil-spirv's errors reach the log of the
-// library that loads it): the first few of each one by one, and the counts with the most frequent causes at 1-4
-// shaders and at every power of two.
+// library that loads it): the first few made one by one; a stop once for each shader the program has (by its
+// fingerprint), the first 64 of them, so that one shader asked again and again does not take the lines of the
+// others (start 2026-12-03 17:13); and the counts with the most frequent causes at 1-4 shaders and at every power
+// of two.
 std::mutex g_door_lock;
 std::map<std::string, unsigned> g_door_reasons;
 unsigned g_door_made = 0;
 unsigned g_door_waiting = 0;
+std::set<std::string> g_door_stopped_named;
 
 void note_door_result(bool made, const std::string &reason, const std::string &name)
 {
@@ -109,7 +112,7 @@ void note_door_result(bool made, const std::string &reason, const std::string &n
 	{
 		g_door_waiting++;
 		g_door_reasons[reason]++;
-		if (g_door_waiting <= 24)
+		if (g_door_stopped_named.size() < 64 && g_door_stopped_named.insert(name).second)
 			LOGE("xbox door: a shader of the program (%s): the reading stops at: %s\n", name.c_str(), reason.c_str());
 	}
 	unsigned seen = g_door_made + g_door_waiting;
