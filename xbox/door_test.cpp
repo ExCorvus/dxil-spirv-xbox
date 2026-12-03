@@ -1021,10 +1021,25 @@ int main(int argc, char **argv)
 		{ { "SV_Position", 0, 1, 3, 0, 0xF, 4 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 2 } },
 		{ { "SV_Target", 0, 64, 3, 0, 0xF, 0 } },
 	};
+	// A vertex shader's inputs (D4): input element r is found in v[4 + 4r .. 7 + 4r]. One that reads v4 at its start
+	// with an element at register 0, made; one that reads v12 with no element at register 2, not made; one that calls
+	// the input stage through a pair of registers (s_swappc_b64) and exports what it comes back with, made.
 	Shader drawing_vertex_reads_start = drawing_vertex;
-	drawing_vertex_reads_start.name = "door_drawing_vertex_reads_start_not_yet";
-	drawing_vertex_reads_start.code[0] = 0x7E000304u;  // v_mov_b32 v0, v4 (an input the vertex brings: not yet)
-	drawing_vertex_reads_start.expect_made = false;
+	drawing_vertex_reads_start.name = "door_drawing_vertex_input_at_start";
+	drawing_vertex_reads_start.code[0] = 0x7E000304u;  // v_mov_b32 v0, v4 (the first component of input element 0)
+	Shader drawing_vertex_no_element = drawing_vertex;
+	drawing_vertex_no_element.name = "door_drawing_vertex_input_without_element";
+	drawing_vertex_no_element.code[0] = 0x7E00030Cu;  // v_mov_b32 v0, v12 (element 2: the list has none)
+	drawing_vertex_no_element.expect_made = false;
+	Shader drawing_vertex_fetch = drawing_vertex;
+	drawing_vertex_fetch.name = "door_drawing_vertex_fetch_call";
+	drawing_vertex_fetch.code = {
+		0xBE800000u | (20u << 16) | (33u << 8) | 22u,  // s_swappc_b64 s[20:21], s[22:23] (the input stage)
+		0xF8000203u, 0x00000908u,                      // exp param0 v8, v9 (x, y)
+		0xF80008CFu, 0x07060504u,                      // exp pos0 v4, v5, v6, v7 done
+		0xBF810000u,                                   // s_endpgm
+	};
+	drawing_vertex_fetch.inputs = { { "POSITION", 0, 0, 3, 0, 0x7, 0 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 0 } };
 
 	// What a drawing shader receives at its start (D3): a vertex shader whose list names the vertex's number finds it
 	// in v0, made; one that reads v3 (taken to be the instance number, not confirmed) is not yet, by name. A pixel
@@ -1060,7 +1075,7 @@ int main(int argc, char **argv)
 	drawing_pixel_weight.expect_made = false;
 
 	int failures = 0;
-	for (const Shader *s : { &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,

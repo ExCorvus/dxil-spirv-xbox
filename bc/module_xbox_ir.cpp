@@ -419,8 +419,20 @@ private:
 	int vertex_number_element = -1;
 	int position_element = -1;
 	int interpolation_reg = -1;
-	// A register read at the start by something other than a move into M0 (find_inputs).
+	// A register read at the start by something other than a move into M0 or, in a vertex shader, the call that
+	// fetches the vertex inputs (find_inputs).
 	std::array<bool, 128> start_read_not_m0{};
+	// A vertex shader's inputs (D4). The Windows console's input stage is a piece of code the vertex shader calls
+	// through a pair of registers (s_swappc_b64); it comes back with input element r in v[4 + 4r .. 7 + 4r], one
+	// register for each component (the weave's translator, measured on the program's vertex shaders; that the call
+	// comes back with them in place is taken to be so, not established). A shader without the call that reads those
+	// registers at its start finds them there the same way.
+	bool vertex_fetch_call(const MInst &ins) const
+	{
+		return drawing && in.stage == 1 && ins.format == WalkFormat::kSop1 && ins.opcode == 33;
+	}
+	bool vertex_inputs_at_start = false;
+	void emit_vertex_inputs(bool at_start);
 	bool read_drawing_setup();
 	bool emit_exp(const MInst &ins);
 	bool output_element(const MInst &ins, unsigned channel, unsigned *id, unsigned *col, bool *is_float);
@@ -1395,6 +1407,8 @@ bool Door::build_blocks()
 	for (size_t i = 0; i < c.size(); i++)
 	{
 		auto &ins = c[i];
+		if (vertex_fetch_call(ins))
+			continue;  // the call to the input stage: it comes back to the next instruction
 		if (ins.format == WalkFormat::kSop1 && (ins.opcode == 32 || ins.opcode == 33 || ins.opcode == 34))
 			return refuse_at(ins, "a jump to an address held in registers");
 		if (ins.format == WalkFormat::kSopk && ins.opcode == 22)
@@ -1515,6 +1529,16 @@ void Door::register_use(const MInst &ins, std::array<bool, 128> &rsr, std::array
 		if (op == 31)
 		{
 			w_s(ins.dst.index, 2);  // s_getpc_b64 reads nothing
+			break;
+		}
+		if (vertex_fetch_call(ins))
+		{
+			// Reads the pair it calls through, writes the pair for the way back and the input elements' registers.
+			r_op(ins.src[0], 2);
+			w_s(ins.dst.index, 2);
+			for (auto &e : in.inputs.elements)
+				if (e.system_value == 0 && e.shader_register <= 62)
+					w_v(4 + 4 * e.shader_register, 4);
 			break;
 		}
 		if (op == 28 || op == 30)
@@ -2078,8 +2102,8 @@ bool Door::find_inputs()
 			std::array<bool, 128> rs{}, ws{};
 			std::array<bool, 256> rv{}, wvv{};
 			register_use(code()[i], rs, ws, rv, wvv);
-			const bool into_m0 = code()[i].format == WalkFormat::kSop1 && code()[i].opcode == 3 &&
-			                     code()[i].dst.index == kM0;
+			const bool into_m0 = (code()[i].format == WalkFormat::kSop1 && code()[i].opcode == 3 &&
+			                      code()[i].dst.index == kM0) || vertex_fetch_call(code()[i]);
 			for (int r = 0; r < 128; r++)
 			{
 				if (rs[r] && !w[r] && !into_m0)
@@ -2202,6 +2226,8 @@ bool Door::check_inputs()
 			return refuse("the program reads its scratch offset (it keeps registers in memory)");
 		if (drawing && in.stage == 0 && int(r) == interpolation_reg && !start_read_not_m0[r])
 			continue;  // only moved into M0: the chip's interpolation reads it there, the PC interpolates itself
+		if (drawing && in.stage == 1 && !start_read_not_m0[r])
+			continue;  // only the address of the input stage's code, which the call goes through
 		if (drawing && r >= user_sgprs && strong_s[r])
 		{
 			other += other.empty() ? "s" : " s";
@@ -2318,7 +2344,15 @@ bool Door::check_inputs()
 			if (in.stage == 0 && v <= 1)
 				return refuse("a pixel shader reads an interpolation weight (v0, v1) as a number: not yet");
 			if (in.stage == 1 && v >= 4)
-				inputs += (inputs.empty() ? "v" : " v") + std::to_string(v);
+			{
+				bool named = false;
+				for (auto &e : els)
+					named = named || (e.system_value == 0 && e.shader_register == (v - 4) / 4);
+				if (named)
+					vertex_inputs_at_start = true;
+				else
+					inputs += (inputs.empty() ? "v" : " v") + std::to_string(v);
+			}
 			else
 				read += (read.empty() ? "v" : " v") + std::to_string(v);
 		}
@@ -2329,7 +2363,8 @@ bool Door::check_inputs()
 			                              "weights and the x and y of its position): not yet",
 			              read);
 		if (!inputs.empty())
-			return refuse("a vertex shader reads its input registers at its start (its vertex inputs): not yet", inputs);
+			return refuse("a vertex shader reads an input register at its start that no element of its input list "
+			              "stands for", inputs);
 		if (uses_lds)
 			return refuse("a drawing shader uses group memory: not yet");
 		return true;
@@ -2945,6 +2980,8 @@ bool Door::emit_prologue()
 		emit(ctx.construct<StoreInst>(vreg[0], dx(DXIL::Op::LoadInput, t_i32(), t_i32(),
 		                                          { c32(uint32_t(vertex_number_element)), c32(0), c32(0),
 		                                            UndefValue::get(t_i32()) })));
+	if (drawing && vertex_inputs_at_start)
+		emit_vertex_inputs(true);
 	if (drawing && position_element >= 0)
 		for (unsigned c = 0; c < 2 && 2 + c <= max_vgpr; c++)
 			emit(ctx.construct<StoreInst>(vreg[2 + c],
@@ -3068,6 +3105,44 @@ bool Door::read_drawing_setup()
 	user_sgprs = word >> 16;
 	thread_id_vgprs = 0;
 	return true;
+}
+
+// A vertex shader's inputs put into their registers: element r's components into v[4 + 4r .. 7 + 4r], a float as its
+// bits; a component the element does not have reads 0, or 1.0 for the fourth (the weave's translator: taken to be
+// so). At the shader's start every lane gets them; at the call to the input stage, the lanes that are live.
+void Door::emit_vertex_inputs(bool at_start)
+{
+	const auto &els = in.inputs.elements;
+	for (size_t i = 0; i < els.size(); i++)
+	{
+		const SignatureElement &e = els[i];
+		if (e.system_value != 0 || e.shader_register > 62)
+			continue;
+		unsigned first = 0;
+		while (first < 4 && !(e.mask & (1u << first)))
+			first++;
+		for (unsigned c = 0; c < 4; c++)
+		{
+			const unsigned reg = 4 + 4 * e.shader_register + c;
+			if (reg > max_vgpr || reg >= 256 || !vreg[reg])
+				continue;
+			Value *v;
+			if (e.mask & (1u << c))
+			{
+				const bool is_float = e.component_type == 3;
+				v = dx(DXIL::Op::LoadInput, is_float ? t_f32() : t_i32(), is_float ? t_f32() : t_i32(),
+				       { c32(uint32_t(i)), c32(0), c32(c - first), UndefValue::get(t_i32()) });
+				if (is_float)
+					v = as_i(v);
+			}
+			else
+				v = c32(c == 3 ? 0x3f800000u : 0u);
+			if (at_start)
+				wv_raw(reg, v);
+			else
+				wv(reg, v);
+		}
+	}
 }
 
 // The output element an export writes for one of its four channels, by AMD's public export targets: 0 to 7 the
@@ -3346,6 +3421,12 @@ bool Door::emit_sop1(const MInst &ins)
 			if (ins.src[0].kind == OperandKind::kSgpr && ins.src[0].index + i <= kLastSgpr && d + i <= kLastSgpr)
 				write_shadow(d + i, read_shadow(ins.src[0].index + i));
 	};
+	if (vertex_fetch_call(ins))
+	{
+		// The call to the input stage: nothing of it is carried out but what it comes back with.
+		emit_vertex_inputs(false);
+		return true;
+	}
 	switch (op)
 	{
 	case 3:
