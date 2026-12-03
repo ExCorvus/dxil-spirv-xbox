@@ -1140,6 +1140,30 @@ int main(int argc, char **argv)
 	Shader drawing_pixel_m0 = drawing_pixel;
 	drawing_pixel_m0.name = "door_drawing_pixel_interpolation_value";
 	drawing_pixel_m0.code.insert(drawing_pixel_m0.code.begin(), 0xBE800000u | (124u << 16) | (3u << 8) | 8u);  // s_mov_b32 m0, s8
+	// The same value saved first into another register, s8 written anew, and the copy moved into M0 (the way the
+	// program's pixel shaders at 7 s hold it): made. The copy read as a number as well: not yet.
+	Shader drawing_pixel_m0_copy = drawing_pixel;
+	drawing_pixel_m0_copy.name = "door_drawing_pixel_interpolation_value_through_a_copy";
+	drawing_pixel_m0_copy.code.insert(drawing_pixel_m0_copy.code.begin(),
+	                                  { 0xBE800000u | (40u << 16) | (3u << 8) | 8u,      // s_mov_b32 s40, s8
+	                                    0xBE800000u | (8u << 16) | (3u << 8) | 128u,     // s_mov_b32 s8, 0
+	                                    0xBE800000u | (124u << 16) | (3u << 8) | 40u }); // s_mov_b32 m0, s40
+	Shader drawing_pixel_m0_copy_used = drawing_pixel;
+	drawing_pixel_m0_copy_used.name = "door_refused_pixel_interpolation_value_copy_used_otherwise";
+	drawing_pixel_m0_copy_used.code.insert(drawing_pixel_m0_copy_used.code.begin(),
+	                                       { 0xBE800000u | (40u << 16) | (3u << 8) | 8u,       // s_mov_b32 s40, s8
+	                                         0xBE800000u | (124u << 16) | (3u << 8) | 40u,     // s_mov_b32 m0, s40
+	                                         0x80000000u | (41u << 16) | (129u << 8) | 40u }); // s_add_u32 s41, s40, 1
+	drawing_pixel_m0_copy_used.expect_made = false;
+	// The copy moved into M0, then its register written anew and read for something else (the way the program's
+	// pixel shaders at 7 s use s2 again): the copy's value goes only into M0, made.
+	Shader drawing_pixel_m0_copy_reused = drawing_pixel;
+	drawing_pixel_m0_copy_reused.name = "door_drawing_pixel_interpolation_value_copy_register_reused";
+	drawing_pixel_m0_copy_reused.code.insert(drawing_pixel_m0_copy_reused.code.begin(),
+	                                         { 0xBE800000u | (40u << 16) | (3u << 8) | 8u,       // s_mov_b32 s40, s8
+	                                           0xBE800000u | (124u << 16) | (3u << 8) | 40u,     // s_mov_b32 m0, s40
+	                                           0xBE800000u | (40u << 16) | (3u << 8) | 129u,     // s_mov_b32 s40, 1
+	                                           0x80000000u | (41u << 16) | (129u << 8) | 40u }); // s_add_u32 s41, s40, 1
 	Shader drawing_pixel_weight = drawing_pixel;
 	drawing_pixel_weight.name = "door_drawing_pixel_weight_as_number_not_yet";
 	drawing_pixel_weight.code[1] = 0x7E020300u;  // v_mov_b32 v1, v0 ... after v0 is written: so read it first
@@ -1359,7 +1383,7 @@ int main(int argc, char **argv)
 
 	int failures = 0;
 	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_built, &drawing_pixel_code_sampler_literal64, &drawing_pixel_code_sampler_literal64_top, &drawing_pixel_code_sampler_branch,&drawing_pixel_code_sampler_ways_differ, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
-	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
+	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_m0_copy, &drawing_pixel_m0_copy_used, &drawing_pixel_m0_copy_reused, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &permlane16, &permlanex16, &class_f16, &class_f16_vop3, &cmpx_class_f16, &fma_mix, &fma_mixlo, &fma_mixhi, &readlane_scalar, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
