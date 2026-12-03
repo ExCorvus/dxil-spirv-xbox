@@ -1219,14 +1219,32 @@ int main(int argc, char **argv)
 		0xF800180Fu, 0x07060504u,  // exp mrt0 v4, v5, v6, v7 done vm
 		0xBF810000u,               // s_endpgm
 	};
-	// The same pixel shader with its sampler's four words put together in the code instead of loaded: not made, and
-	// the line names what each of the four registers holds and which instruction last wrote it.
+	// The same pixel shader with its sampler's four words put together in the code instead of loaded (all four 0:
+	// point filters, no levels, wrap, transparent black border): made, the sampler written as the door's own (a
+	// sampler range of one in a space with the two top bits set, carrying the words).
 	Shader drawing_pixel_code_sampler = drawing_pixel_sample;
-	drawing_pixel_code_sampler.name = "door_refused_pixel_sampler_built_in_the_code";
+	drawing_pixel_code_sampler.name = "door_pixel_sampler_built_in_the_code";
 	drawing_pixel_code_sampler.code.erase(drawing_pixel_code_sampler.code.begin() + 3, drawing_pixel_code_sampler.code.begin() + 5);
 	drawing_pixel_code_sampler.code.insert(drawing_pixel_code_sampler.code.begin() + 3,
 	                                       { 0xBE900380u, 0xBE910380u, 0xBE920380u, 0xBE930380u });  // s_mov_b32 s16..s19, 0
-	drawing_pixel_code_sampler.expect_made = false;
+	drawing_pixel_code_sampler.expect_made = true;
+	// The same with a sampler as a program writes one: clamp to the edge in all three directions, levels 0 to all,
+	// bilinear filters, linear between levels; each word a literal: made.
+	Shader drawing_pixel_code_sampler_linear = drawing_pixel_sample;
+	drawing_pixel_code_sampler_linear.name = "door_pixel_sampler_built_in_the_code_linear";
+	drawing_pixel_code_sampler_linear.code.erase(drawing_pixel_code_sampler_linear.code.begin() + 3,
+	                                             drawing_pixel_code_sampler_linear.code.begin() + 5);
+	drawing_pixel_code_sampler_linear.code.insert(drawing_pixel_code_sampler_linear.code.begin() + 3,
+	                                              { 0xBE9003FFu, 0x00000092u,    // s_mov_b32 s16, 0x92
+	                                                0xBE9103FFu, 0x00FFF000u,    // s_mov_b32 s17, 0x00fff000
+	                                                0xBE9203FFu, 0x08500000u,    // s_mov_b32 s18, 0x08500000
+	                                                0xBE930380u });              // s_mov_b32 s19, 0
+	drawing_pixel_code_sampler_linear.expect_made = true;
+	// A sampler built in the code that turns sRGB into linear itself (word 0 bit 20): not made, with that reason.
+	Shader drawing_pixel_code_sampler_degamma = drawing_pixel_code_sampler_linear;
+	drawing_pixel_code_sampler_degamma.name = "door_refused_pixel_sampler_built_in_the_code_degamma";
+	drawing_pixel_code_sampler_degamma.code[4] = 0x00100092u;
+	drawing_pixel_code_sampler_degamma.expect_made = false;
 	// The same pixel shader reading s20 at its start (beyond its user registers, and not the register after the
 	// table's last): not made, and the line names the instruction that first reads it.
 	Shader drawing_pixel_start_register = drawing_pixel_sample;
@@ -1239,7 +1257,7 @@ int main(int argc, char **argv)
 	sample_outside_pixel.expect_made = false;
 
 	int failures = 0;
-	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,

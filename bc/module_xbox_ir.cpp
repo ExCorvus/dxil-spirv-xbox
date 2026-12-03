@@ -614,7 +614,8 @@ private:
 	                       DXIL::ComponentType comp = DXIL::ComponentType::F32);
 	bool heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls, DXIL::ResourceKind kind,
 	                 Value **h, DXIL::ResourceType *cls_out, DXIL::ComponentType comp);
-	bool sampler_handle(const MInst &ins, unsigned first_reg, Value **h);
+	bool sampler_handle(const MInst &ins, unsigned first_reg, Value **h, bool compare = false);
+	bool fixed_sampler_handle(const MInst &ins, unsigned first_reg, bool compare, Value **h);
 
 	// the memory the group shares
 	Value *lds_pointer(Value *byte, Value **inside);
@@ -1164,7 +1165,91 @@ bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int
 	return true;
 }
 
-bool Door::sampler_handle(const MInst &ins, unsigned first_reg, Value **h)
+// A sampler the shader builds itself: each of its four registers is written once in the whole shader, by a plain
+// move of a constant (s_mov_b32 with an inline constant or a literal word), before the sample. The four words are
+// then the sampler, as the card's sampler words describe one (AMD's published instruction set reference for this
+// generation, "Image Sampler": word 0 the three address modes, the anisotropy ratio, the compare function and the
+// filter mode; word 1 the smallest and largest level; word 2 the level bias and the four filters; word 3 the
+// border colour). The door writes the sample with a sampler of exactly that kind: a sampler range of one in a space
+// the program's root signatures do not use (bit 30 set, bit 31 clear), whose space and register number carry what
+// the words say, packed; the graphics library builds that sampler into the shader (vkd3d-xbox, the door's
+// samplers). Both numbers stay below 2^31: the SPIR-V writer leaves out a descriptor set or binding at or above it.
+// ExCorvus, 2026-12-03: "we need to translate these things"; "Yes, build it".
+//
+// The packing (61 bits; the space's low 30 bits are bits 31..60, the register number bits 0..30):
+//   0..8 the address modes u, v, w (3 bits each, the card's numbering); 9..11 the anisotropy ratio (0 = 1x .. 4 =
+//   16x); 12..14 the compare function (the card's numbering, the same order as Vulkan's); 15 the sample compares;
+//   16..17 the filter mode (0 blend, 1 minimum, 2 maximum); 18..19 the magnifying filter, 20..21 the minifying filter
+//   (0 point, 1 bilinear, 2 anisotropic point, 3 anisotropic bilinear); 22..23 the level filter (0 none, 1 point, 2
+//   linear); 24..25 the border colour (0 transparent black, 1 opaque black, 2 opaque white); 26..37 the smallest level
+//   and 38..49 the largest (unsigned, 8 fraction bits); 50..60 the level bias (signed, 5 fraction bits: the card's
+//   bias has 8, and a sampler whose three lowest bias bits are not 0 is not written yet).
+bool Door::fixed_sampler_handle(const MInst &ins, unsigned first_reg, bool compare, Value **h)
+{
+	uint32_t w[4] = {};
+	for (unsigned i = 0; i < 4; i++)
+	{
+		const unsigned r = first_reg + i;
+		const MInst *writer = nullptr;
+		unsigned writes = 0;
+		for (auto &c : code())
+		{
+			std::array<bool, 128> rs{}, ws{};
+			std::array<bool, 256> rv{}, wv{};
+			register_use(c, rs, ws, rv, wv);
+			if (ws[r])
+			{
+				writes++;
+				writer = &c;
+			}
+		}
+		if (writes != 1 || !writer || writer->pc >= ins.pc || writer->format != WalkFormat::kSop1 ||
+		    writer->opcode != 3 || writer->source_count < 1 || !writer->src[0].value_known ||
+		    (writer->src[0].kind != xbox_door::OperandKind::kInline &&
+		     writer->src[0].kind != xbox_door::OperandKind::kLiteral))
+			return false;
+		w[i] = writer->src[0].value;
+	}
+	const uint32_t clamp_x = w[0] & 7, clamp_y = (w[0] >> 3) & 7, clamp_z = (w[0] >> 6) & 7;
+	const uint32_t aniso = (w[0] >> 9) & 7, func = (w[0] >> 12) & 7, unnormalized = (w[0] >> 15) & 1;
+	const uint32_t degamma = (w[0] >> 20) & 1, filter_mode = (w[0] >> 29) & 3;
+	const uint32_t min_lod = w[1] & 0xfff, max_lod = (w[1] >> 12) & 0xfff;
+	const uint32_t bias = w[2] & 0x3fff, mag = (w[2] >> 20) & 3, min = (w[2] >> 22) & 3, mip = (w[2] >> 26) & 3;
+	const uint32_t border = (w[3] >> 30) & 3;
+	for (uint32_t c : { clamp_x, clamp_y, clamp_z })
+		if (c == 5 || c == 7)
+			return refuse_at(ins, "a sampler built in the code that mirrors once up to a border: not yet");
+	if (unnormalized)
+		return refuse_at(ins, "a sampler built in the code with coordinates in texels");
+	if (degamma)
+		return refuse_at(ins, "a sampler built in the code that turns sRGB into linear itself: not yet");
+	if (border == 3)
+		return refuse_at(ins, "a sampler built in the code with its border colour from a table: not yet");
+	if (filter_mode == 3 || mip == 3 || aniso > 4)
+		return refuse_at(ins, "a sampler built in the code with a filter number the reference does not name");
+	if (bias & 7)
+		return refuse_at(ins, "a sampler built in the code with a level bias finer than a 32nd: not yet");
+	uint64_t p = 0;
+	p |= uint64_t(clamp_x) | (uint64_t(clamp_y) << 3) | (uint64_t(clamp_z) << 6);
+	p |= uint64_t(aniso) << 9;
+	p |= uint64_t(func) << 12;
+	p |= uint64_t(compare ? 1 : 0) << 15;
+	p |= uint64_t(filter_mode) << 16;
+	p |= uint64_t(mag) << 18;
+	p |= uint64_t(min) << 20;
+	p |= uint64_t(mip) << 22;
+	p |= uint64_t(border) << 24;
+	p |= uint64_t(min_lod) << 26;
+	p |= uint64_t(max_lod) << 38;
+	p |= uint64_t(bias >> 3) << 50;
+	const uint32_t space = 0x40000000u | uint32_t(p >> 31);
+	const uint32_t reg = uint32_t(p) & 0x7fffffffu;
+	uint32_t r = range(DXIL::ResourceType::Sampler, DXIL::ResourceKind::Sampler, space, reg, 1);
+	*h = handle(DXIL::ResourceType::Sampler, r, c32(reg));
+	return true;
+}
+
+bool Door::sampler_handle(const MInst &ins, unsigned first_reg, Value **h, bool compare)
 {
 	if (first_reg + 3 > kLastSgpr)
 		return refuse_at(ins, "a sampler in registers past the ordinary ones");
@@ -1173,6 +1258,14 @@ bool Door::sampler_handle(const MInst &ins, unsigned first_reg, Value **h)
 	{
 		if (f0.kind == FactKind::Conflict)
 			return refuse_at(ins, "a sampler that differs on the paths that reach its use");
+		if (f0.kind == FactKind::None)
+		{
+			const bool before = why.empty();
+			if (fixed_sampler_handle(ins, first_reg, compare, h))
+				return true;
+			if (!before || !why.empty())
+				return false;  // fixed_sampler_handle refused with its own reason
+		}
 		// Said with the reason, as a state: what the door holds about each of the sampler's four registers here, and
 		// the instruction before this one in the code that last writes each (for a scalar load: through which pair,
 		// at which byte, and what the door holds about that pair).
@@ -5846,7 +5939,7 @@ bool Door::emit_mimg(const MInst &ins)
 		if (cls != DXIL::ResourceType::SRV)
 			return refuse_at(ins, "a sample from an image that is no read-only view");
 		Value *s = nullptr;
-		if (!sampler_handle(ins, m.ssamp * 4, &s))
+		if (!sampler_handle(ins, m.ssamp * 4, &s, compare))
 			return false;
 		Value *bias = biased ? faddress() : nullptr;
 		Value *dref = compare ? faddress() : nullptr;
@@ -5940,7 +6033,7 @@ bool Door::emit_mimg(const MInst &ins)
 		if (cls != DXIL::ResourceType::SRV)
 			return refuse_at(ins, "a gather from an image that is no read-only view");
 		Value *s = nullptr;
-		if (!sampler_handle(ins, m.ssamp * 4, &s))
+		if (!sampler_handle(ins, m.ssamp * 4, &s, compare))
 			return false;
 		Value *dref = compare ? faddress() : nullptr;
 		Value *c[4] = { undef_f, undef_f, undef_f, undef_f };
