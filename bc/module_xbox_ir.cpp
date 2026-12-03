@@ -2455,6 +2455,46 @@ bool Door::find_inputs()
 			}
 		}
 	}
+	// A plain move of a scalar register into M0 (s_mov_b32 m0, sN).
+	auto move_into_m0 = [](const auto &ins) {
+		return ins.format == WalkFormat::kSop1 && ins.opcode == 3 && ins.dst.index == kM0;
+	};
+	// A plain copy of a scalar register into another (s_mov_b32 sY, sN) whose value goes only into M0: the value goes
+	// into M0 as with the direct move. The program's pixel shaders save the register after their table's last this
+	// way before they use its place (s11 copied into s2 at 0x1c and written anew at 0x20; s2 itself is used again
+	// later for something else; ExCorvus, 2026-12-03: "Yes, build it"). The copy's value lasts until the copy is
+	// written anew: in its block every read before that must move it into M0. If it is not written anew in its
+	// block, its value may go on to other blocks; then no other instruction of the program may write the copy and
+	// every one that reads it must move it into M0.
+	auto into_m0_through_copy = [&](size_t i, size_t last) {
+		const auto &ins = code()[i];
+		if (ins.format != WalkFormat::kSop1 || ins.opcode != 3 || ins.dst.kind != OperandKind::kSgpr ||
+		    ins.src[0].kind != OperandKind::kSgpr || ins.dst.index > kLastSgpr)
+			return false;
+		const unsigned copy = ins.dst.index;
+		for (size_t j = i + 1; j <= last; j++)
+		{
+			std::array<bool, 128> ors{}, ows{};
+			std::array<bool, 256> orv{}, owv{};
+			register_use(code()[j], ors, ows, orv, owv);
+			if (ors[copy] && !move_into_m0(code()[j]))
+				return false;
+			if (ows[copy])
+				return true;
+		}
+		unsigned writes = 0;
+		for (auto &other : code())
+		{
+			std::array<bool, 128> ors{}, ows{};
+			std::array<bool, 256> orv{}, owv{};
+			register_use(other, ors, ows, orv, owv);
+			if (ows[copy])
+				writes++;
+			if (ors[copy] && !move_into_m0(other))
+				return false;
+		}
+		return writes == 1;
+	};
 	for (size_t bi = 0; bi < blocks.size(); bi++)
 	{
 		auto &b = blocks[bi];
@@ -2467,8 +2507,8 @@ bool Door::find_inputs()
 			std::array<bool, 128> rs{}, ws{};
 			std::array<bool, 256> rv{}, wvv{};
 			register_use(code()[i], rs, ws, rv, wvv);
-			const bool into_m0 = (code()[i].format == WalkFormat::kSop1 && code()[i].opcode == 3 &&
-			                      code()[i].dst.index == kM0) || vertex_fetch_call(code()[i]);
+			const bool into_m0 = move_into_m0(code()[i]) || vertex_fetch_call(code()[i]) ||
+			                     into_m0_through_copy(i, b.last);
 			for (int r = 0; r < 128; r++)
 			{
 				if (rs[r] && !w[r] && !into_m0)
@@ -2677,6 +2717,44 @@ bool Door::check_inputs()
 				snprintf(one, sizeof(one), "; s%u first read by %s at 0x%x", r,
 				         ins.name ? ins.name : isa_format_name(ins.format), unsigned(ins.pc));
 				uses += one;
+				// A plain copy into another scalar register: where it goes, and the instructions that write or read
+				// that register, in the code's order (up to eight; each with where it is and, for a branch or the end
+				// of a block, so marked).
+				if (ins.format == WalkFormat::kSop1 && ins.opcode == 3 && ins.dst.kind == OperandKind::kSgpr &&
+				    ins.dst.index <= kLastSgpr)
+				{
+					const unsigned copy = ins.dst.index;
+					std::string seen;
+					unsigned listed = 0;
+					for (auto &other : code())
+					{
+						std::array<bool, 128> ors{}, ows{};
+						std::array<bool, 256> orv{}, owv{};
+						register_use(other, ors, ows, orv, owv);
+						if (!ors[copy] && !ows[copy])
+							continue;
+						if (listed++ == 8)
+						{
+							seen += ", ...";
+							break;
+						}
+						const bool m0 = other.format == WalkFormat::kSop1 && other.opcode == 3 && other.dst.index == kM0;
+						char at[112];
+						snprintf(at, sizeof(at), "%s%s %s at 0x%x", seen.empty() ? "" : ", ",
+						         ors[copy] ? (m0 ? "moved into M0 by" : "read by") : "written by",
+						         other.name ? other.name : isa_format_name(other.format), unsigned(other.pc));
+						seen += at;
+					}
+					for (size_t bi = 0; bi < blocks.size(); bi++)
+						if (code()[blocks[bi].first].pc <= ins.pc && ins.pc <= code()[blocks[bi].last].pc)
+						{
+							char end[64];
+							snprintf(end, sizeof(end), "; its block ends at 0x%x", unsigned(code()[blocks[bi].last].pc));
+							seen += end;
+							break;
+						}
+					uses += " into s" + std::to_string(copy) + " (s" + std::to_string(copy) + ": " + seen + ")";
+				}
 				said++;
 				break;
 			}
