@@ -1165,8 +1165,8 @@ bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int
 	return true;
 }
 
-// A sampler the shader builds itself: each of its four registers is written once in the whole shader, by a plain
-// move of a constant (s_mov_b32 with an inline constant or a literal word), before the sample. The four words are
+// A sampler the shader builds itself: the values of its four registers at the sample are known from the
+// instructions of the sample's own block (constants moved and put together there). The four words are
 // then the sampler, as the card's sampler words describe one (AMD's published instruction set reference for this
 // generation, "Image Sampler": word 0 the three address modes, the anisotropy ratio, the compare function and the
 // filter mode; word 1 the smallest and largest level; word 2 the level bias and the four filters; word 3 the
@@ -1186,29 +1186,116 @@ bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int
 //   bias has 8, and a sampler whose three lowest bias bits are not 0 is not written yet).
 bool Door::fixed_sampler_handle(const MInst &ins, unsigned first_reg, bool compare, Value **h)
 {
+	// The four words' values, worked out instruction by instruction from the start of the block that holds the
+	// sample (inside one block every instruction before the sample runs, in order): plain moves of 32 and 64 bits,
+	// the 16-bit move (s_movk_i32), and the two-source scalar operations on 32 bits whose sources are known. Any
+	// other write makes a register unknown.
+	const auto &all = code();
+	const size_t at = size_t(&ins - all.data());
+	size_t from = 0;
+	for (auto &b : blocks)
+		if (b.first <= at && at <= b.last)
+			from = b.first;
+	std::array<bool, 128> known{};
+	std::array<uint32_t, 128> val{};
+	auto source = [&](const xbox_door::Operand &o, uint32_t &v) -> bool {
+		if (o.kind == xbox_door::OperandKind::kSgpr && o.index < 128 && known[o.index])
+		{
+			v = val[o.index];
+			return true;
+		}
+		if ((o.kind == xbox_door::OperandKind::kInline || o.kind == xbox_door::OperandKind::kLiteral) && o.value_known)
+		{
+			v = o.value;
+			return true;
+		}
+		return false;
+	};
+	for (size_t k = from; k < at; k++)
+	{
+		const MInst &c = all[k];
+		std::array<bool, 128> rs{}, ws{};
+		std::array<bool, 256> rv{}, wv{};
+		register_use(c, rs, ws, rv, wv);
+		uint32_t a = 0, b = 0, out = 0;
+		bool have = false, wide = false;
+		uint64_t out64 = 0;
+		if (c.format == WalkFormat::kSop1 && c.opcode == 3 && c.source_count >= 1)
+			have = source(c.src[0], out);
+		else if (c.format == WalkFormat::kSop1 && c.opcode == 4 && c.source_count >= 1)
+		{
+			// A 64-bit move: from a known pair, or an integer inline constant (sign-extended to 64 bits). A
+			// literal word or a floating-point inline constant takes another form on 64 bits: not followed.
+			const auto &o = c.src[0];
+			if (o.kind == xbox_door::OperandKind::kSgpr && o.index + 1 < 128 && known[o.index] && known[o.index + 1])
+			{
+				out64 = uint64_t(val[o.index]) | (uint64_t(val[o.index + 1]) << 32);
+				have = wide = true;
+			}
+			else if (o.kind == xbox_door::OperandKind::kInline && o.value_known && o.index >= 128 && o.index <= 208)
+			{
+				out64 = uint64_t(int64_t(int32_t(o.value)));
+				have = wide = true;
+			}
+		}
+		else if (c.format == WalkFormat::kSopk && c.opcode == 0 && c.has_immediate)
+		{
+			out = uint32_t(int32_t(int16_t(uint16_t(c.immediate))));
+			have = true;
+		}
+		else if (c.format == WalkFormat::kSop2 && c.source_count >= 2 && source(c.src[0], a) && source(c.src[1], b))
+		{
+			have = true;
+			switch (c.opcode)
+			{
+			case 0: case 2: out = a + b; break;         // s_add_u32, s_add_i32
+			case 1: case 3: out = a - b; break;         // s_sub_u32, s_sub_i32
+			case 14: out = a & b; break;                // s_and_b32
+			case 16: out = a | b; break;                // s_or_b32
+			case 18: out = a ^ b; break;                // s_xor_b32
+			case 20: out = a & ~b; break;               // s_andn2_b32
+			case 22: out = a | ~b; break;               // s_orn2_b32
+			case 30: out = a << (b & 31); break;        // s_lshl_b32
+			case 32: out = a >> (b & 31); break;        // s_lshr_b32
+			case 34: out = uint32_t(int32_t(a) >> (b & 31)); break;  // s_ashr_i32
+			case 36: out = (((a & 31) ? ((1u << (a & 31)) - 1u) : 0u) << (b & 31)); break;  // s_bfm_b32: a mask of a bits at b
+			case 38: out = a * b; break;                // s_mul_i32
+			case 39:                                    // s_bfe_u32: offset b[4:0], width b[22:16]
+			{
+				const uint32_t off = b & 31, width = (b >> 16) & 0x7f;
+				out = width == 0 ? 0u : width >= 32 ? (a >> off) : ((a >> off) & ((1u << width) - 1u));
+				break;
+			}
+			default: have = false; break;
+			}
+		}
+		for (unsigned r = 0; r < 128; r++)
+			if (ws[r])
+				known[r] = false;
+		if (have && c.has_destination && c.dst.kind == xbox_door::OperandKind::kSgpr && c.dst.index < 128)
+		{
+			if (wide)
+			{
+				if (c.dst.index + 1 < 128)
+				{
+					val[c.dst.index] = uint32_t(out64);
+					val[c.dst.index + 1] = uint32_t(out64 >> 32);
+					known[c.dst.index] = known[c.dst.index + 1] = true;
+				}
+			}
+			else
+			{
+				val[c.dst.index] = out;
+				known[c.dst.index] = true;
+			}
+		}
+	}
 	uint32_t w[4] = {};
 	for (unsigned i = 0; i < 4; i++)
 	{
-		const unsigned r = first_reg + i;
-		const MInst *writer = nullptr;
-		unsigned writes = 0;
-		for (auto &c : code())
-		{
-			std::array<bool, 128> rs{}, ws{};
-			std::array<bool, 256> rv{}, wv{};
-			register_use(c, rs, ws, rv, wv);
-			if (ws[r])
-			{
-				writes++;
-				writer = &c;
-			}
-		}
-		if (writes != 1 || !writer || writer->pc >= ins.pc || writer->format != WalkFormat::kSop1 ||
-		    writer->opcode != 3 || writer->source_count < 1 || !writer->src[0].value_known ||
-		    (writer->src[0].kind != xbox_door::OperandKind::kInline &&
-		     writer->src[0].kind != xbox_door::OperandKind::kLiteral))
+		if (first_reg + i >= 128 || !known[first_reg + i])
 			return false;
-		w[i] = writer->src[0].value;
+		w[i] = val[first_reg + i];
 	}
 	const uint32_t clamp_x = w[0] & 7, clamp_y = (w[0] >> 3) & 7, clamp_z = (w[0] >> 6) & 7;
 	const uint32_t aniso = (w[0] >> 9) & 7, func = (w[0] >> 12) & 7, unnormalized = (w[0] >> 15) & 1;
