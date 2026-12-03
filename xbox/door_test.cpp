@@ -530,6 +530,14 @@ int main(int argc, char **argv)
 	fma_mixhi.code[19] = 0xCC22CA02u;  // v_fma_mixhi_f16 v2, v4.h, |v5.l|, -v1.l clamp
 	fma_mixhi.code.insert(fma_mixhi.code.begin() + 20, 0x9C060B04u);
 
+	// A lane read into a scalar register that nothing else writes, and a vector add that takes it: the register
+	// is written by the program, so it is no value expected at the start. Made.
+	Shader readlane_scalar = lanes_and_memory;
+	readlane_scalar.name = "door_wave64_readlane_into_scalar";
+	readlane_scalar.code[13] = 0xD760000Eu;  // v_readlane_b32 s14, v1, 0
+	readlane_scalar.code[14] = 0x00010101u;
+	readlane_scalar.code[15] = 0x4A08080Eu;  // v_add_nc_u32 v4, s14, v4
+
 	// Wave32, 8 x 8 x 1 threads; a read-only texture at place 0 and a writable texture at place 1 of the table in
 	// s2; thread numbers in v0 and v1.
 	Shader images = {
@@ -1352,7 +1360,7 @@ int main(int argc, char **argv)
 	int failures = 0;
 	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_built, &drawing_pixel_code_sampler_literal64, &drawing_pixel_code_sampler_literal64_top, &drawing_pixel_code_sampler_branch,&drawing_pixel_code_sampler_ways_differ, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
-	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &permlane16, &permlanex16, &class_f16, &class_f16_vop3, &cmpx_class_f16, &fma_mix, &fma_mixlo, &fma_mixhi, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &permlane16, &permlanex16, &class_f16, &class_f16_vop3, &cmpx_class_f16, &fma_mix, &fma_mixlo, &fma_mixhi, &readlane_scalar, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,
