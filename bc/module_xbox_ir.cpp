@@ -2462,38 +2462,48 @@ bool Door::find_inputs()
 	// A plain copy of a scalar register into another (s_mov_b32 sY, sN) whose value goes only into M0: the value goes
 	// into M0 as with the direct move. The program's pixel shaders save the register after their table's last this
 	// way before they use its place (s11 copied into s2 at 0x1c and written anew at 0x20; s2 itself is used again
-	// later for something else; ExCorvus, 2026-12-03: "Yes, build it"). The copy's value lasts until the copy is
-	// written anew: in its block every read before that must move it into M0. If it is not written anew in its
-	// block, its value may go on to other blocks; then no other instruction of the program may write the copy and
-	// every one that reads it must move it into M0.
-	auto into_m0_through_copy = [&](size_t i, size_t last) {
+	// later for something else, also in a later block; ExCorvus, 2026-12-03: "Yes, build it", twice). The copy's
+	// value lasts until the copy is written anew: on every way from the copy, through the blocks that follow, each
+	// read of it before that must move it into M0.
+	auto into_m0_through_copy = [&](size_t i, size_t block) {
 		const auto &ins = code()[i];
 		if (ins.format != WalkFormat::kSop1 || ins.opcode != 3 || ins.dst.kind != OperandKind::kSgpr ||
 		    ins.src[0].kind != OperandKind::kSgpr || ins.dst.index > kLastSgpr)
 			return false;
 		const unsigned copy = ins.dst.index;
-		for (size_t j = i + 1; j <= last; j++)
+		// -1: read other than into M0; 0: written anew (the value ends here); 1: the end of the range is reached.
+		auto scan = [&](size_t from, size_t to) {
+			for (size_t j = from; j <= to; j++)
+			{
+				std::array<bool, 128> ors{}, ows{};
+				std::array<bool, 256> orv{}, owv{};
+				register_use(code()[j], ors, ows, orv, owv);
+				if (ors[copy] && !move_into_m0(code()[j]))
+					return -1;
+				if (ows[copy])
+					return 0;
+			}
+			return 1;
+		};
+		int reached = scan(i + 1, blocks[block].last);
+		if (reached <= 0)
+			return reached == 0;
+		std::vector<bool> seen(blocks.size(), false);
+		std::vector<int> todo(blocks[block].succ.begin(), blocks[block].succ.end());
+		while (!todo.empty())
 		{
-			std::array<bool, 128> ors{}, ows{};
-			std::array<bool, 256> orv{}, owv{};
-			register_use(code()[j], ors, ows, orv, owv);
-			if (ors[copy] && !move_into_m0(code()[j]))
+			const int s = todo.back();
+			todo.pop_back();
+			if (s < 0 || size_t(s) >= blocks.size() || seen[size_t(s)])
+				continue;
+			seen[size_t(s)] = true;
+			reached = scan(blocks[size_t(s)].first, blocks[size_t(s)].last);
+			if (reached < 0)
 				return false;
-			if (ows[copy])
-				return true;
+			if (reached == 1)
+				todo.insert(todo.end(), blocks[size_t(s)].succ.begin(), blocks[size_t(s)].succ.end());
 		}
-		unsigned writes = 0;
-		for (auto &other : code())
-		{
-			std::array<bool, 128> ors{}, ows{};
-			std::array<bool, 256> orv{}, owv{};
-			register_use(other, ors, ows, orv, owv);
-			if (ows[copy])
-				writes++;
-			if (ors[copy] && !move_into_m0(other))
-				return false;
-		}
-		return writes == 1;
+		return true;
 	};
 	for (size_t bi = 0; bi < blocks.size(); bi++)
 	{
@@ -2508,7 +2518,7 @@ bool Door::find_inputs()
 			std::array<bool, 256> rv{}, wvv{};
 			register_use(code()[i], rs, ws, rv, wvv);
 			const bool into_m0 = move_into_m0(code()[i]) || vertex_fetch_call(code()[i]) ||
-			                     into_m0_through_copy(i, b.last);
+			                     into_m0_through_copy(i, bi);
 			for (int r = 0; r < 128; r++)
 			{
 				if (rs[r] && !w[r] && !into_m0)
