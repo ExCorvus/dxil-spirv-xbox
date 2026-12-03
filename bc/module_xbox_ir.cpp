@@ -411,6 +411,16 @@ private:
 	// up) are the registers of the output elements without a system value, in register order.
 	bool drawing = false;
 	std::vector<uint32_t> param_registers;
+	// What a drawing stage finds in its registers at its start, as far as it is known (check_inputs):
+	// a vertex shader's v0 is the vertex's number (the input element with system value 6); a pixel shader's v2 and
+	// v3 are the x and y of its position (the input element with system value 1); and the scalar register right
+	// after the ones the module's first table names holds what the chip's interpolation reads through M0, which the
+	// PC does not need. -1: not given to this shader.
+	int vertex_number_element = -1;
+	int position_element = -1;
+	int interpolation_reg = -1;
+	// A register read at the start by something other than a move into M0 (find_inputs).
+	std::array<bool, 128> start_read_not_m0{};
 	bool read_drawing_setup();
 	bool emit_exp(const MInst &ins);
 	bool output_element(const MInst &ins, unsigned channel, unsigned *id, unsigned *col, bool *is_float);
@@ -1976,6 +1986,7 @@ bool Door::find_inputs()
 	input_v.fill(false);
 	strong_s.fill(false);
 	strong_v.fill(false);
+	start_read_not_m0.fill(false);
 	// The vector registers by layers too (ExCorvus, 2026-12-03: "i feel like all of those have the same reason"): the
 	// filter above was built for the scalar side only, and a vector register written in some layers and read where
 	// the layers meet was still taken as a value the program expects at its start. For v0 to v2 that read as "a
@@ -2067,8 +2078,12 @@ bool Door::find_inputs()
 			std::array<bool, 128> rs{}, ws{};
 			std::array<bool, 256> rv{}, wvv{};
 			register_use(code()[i], rs, ws, rv, wvv);
+			const bool into_m0 = code()[i].format == WalkFormat::kSop1 && code()[i].opcode == 3 &&
+			                     code()[i].dst.index == kM0;
 			for (int r = 0; r < 128; r++)
 			{
+				if (rs[r] && !w[r] && !into_m0)
+					start_read_not_m0[r] = true;
 				if (rs[r] && !w[r])
 					input_s[r] = true;
 				if (rs[r] && !may[r])
@@ -2161,6 +2176,16 @@ bool Door::check_inputs()
 			return refuse("the module's table names a register past the shader's user registers",
 			              "s" + std::to_string(e.scalar_register));
 	}
+	if (drawing && in.stage == 0)
+	{
+		// The register after the last one the module's first table names, and not below 8 (the weave's translator,
+		// measured on the program's pixel shaders 2026-11-28; taken to be so here).
+		unsigned end = 8;
+		for (auto &e : in.tables.layout)
+			if (e.kind != 4)
+				end = std::max(end, unsigned(e.scalar_register) + (e.kind == 0 ? e.count : e.kind == 1 ? 2u : 1u));
+		interpolation_reg = end <= kLastSgpr ? int(end) : -1;
+	}
 	std::string unnamed_user, other;
 	for (unsigned r = 0; r <= kLastSgpr; r++)
 	{
@@ -2175,6 +2200,8 @@ bool Door::check_inputs()
 		}
 		if (int(r) == scratch_reg)
 			return refuse("the program reads its scratch offset (it keeps registers in memory)");
+		if (drawing && in.stage == 0 && int(r) == interpolation_reg && !start_read_not_m0[r])
+			continue;  // only moved into M0: the chip's interpolation reads it there, the PC interpolates itself
 		if (drawing && r >= user_sgprs && strong_s[r])
 		{
 			other += other.empty() ? "s" : " s";
@@ -2241,14 +2268,68 @@ bool Door::check_inputs()
 		              other);
 	if (drawing)
 	{
-		// What a vertex or pixel shader finds in its vector registers at its start (the vertex's number, the
-		// interpolation weights, the pixel's position) comes with the next pieces.
-		std::string read;
+		// What a vertex or pixel shader finds in its vector registers at its start. Known, and given:
+		// - a vertex shader's v0 is the vertex's number, when its input list names one (system value 6; the weave's
+		//   translator read it on one of the program's vertex shaders);
+		// - a pixel shader's v2 and v3 are the x and y of its position, when its input list has one position whose
+		//   x and y, and only those, the shader reads, and the shader reads no vector register past v3 at its start
+		//   (the weave's translator, measured on the program's pixel shaders: 68 of 146 read exactly v2 and v3, the
+		//   others none; the order is the public driver's for a pixel shader's start registers).
+		// A register written on some ways to its read and not on others is not a start value (find_inputs); it
+		// starts at zero. Everything else is said by name: not yet.
+		const auto &els = in.inputs.elements;
+		std::string read, inputs;
+		bool past_v3 = false;
+		for (unsigned v = 4; v < 256; v++)
+			past_v3 = past_v3 || (input_v[v] && strong_v[v]);
 		for (unsigned v = 0; v < 256; v++)
-			if (input_v[v])
+		{
+			if (!input_v[v] || !strong_v[v])
+				continue;
+			if (in.stage == 1 && v == 0)
+			{
+				for (size_t i = 0; i < els.size() && vertex_number_element < 0; i++)
+					if (els[i].system_value == 6)
+						vertex_number_element = int(i);
+				if (vertex_number_element >= 0)
+					continue;
+				return refuse("a vertex shader reads v0 at its start and its input list names no vertex number: not yet");
+			}
+			if (in.stage == 0 && (v == 2 || v == 3) && !past_v3)
+			{
+				if (position_element < 0)
+				{
+					int found = -1, count = 0;
+					for (size_t i = 0; i < els.size(); i++)
+						if (els[i].system_value == 1)
+						{
+							found = int(i);
+							count++;
+						}
+					if (count == 1 && (els[found].use_mask & 0xf) == 0x3 && (els[found].mask & 0x3) == 0x3 &&
+					    els[found].component_type == 3)
+						position_element = found;
+				}
+				if (position_element >= 0)
+					continue;
+				return refuse("a pixel shader reads v2 or v3 at its start and its input list does not say that it reads "
+				              "exactly the x and y of one position: not yet");
+			}
+			if (in.stage == 0 && v <= 1)
+				return refuse("a pixel shader reads an interpolation weight (v0, v1) as a number: not yet");
+			if (in.stage == 1 && v >= 4)
+				inputs += (inputs.empty() ? "v" : " v") + std::to_string(v);
+			else
 				read += (read.empty() ? "v" : " v") + std::to_string(v);
+		}
 		if (!read.empty())
-			return refuse("a drawing shader reads a vector register at its start (its inputs): not yet", read);
+			return refuse(in.stage == 1 ? "a vertex shader reads a start register nothing is known to give it (the "
+			                              "instance number and the rest of its start values): not yet"
+			                            : "a pixel shader reads a start register nothing is known to give it (past its "
+			                              "weights and the x and y of its position): not yet",
+			              read);
+		if (!inputs.empty())
+			return refuse("a vertex shader reads its input registers at its start (its vertex inputs): not yet", inputs);
 		if (uses_lds)
 			return refuse("a drawing shader uses group memory: not yet");
 		return true;
@@ -2858,6 +2939,18 @@ bool Door::emit_prologue()
 	}
 	for (unsigned i = 0; i < thread_id_vgprs && i < 3 && i <= max_vgpr; i++)
 		emit(ctx.construct<StoreInst>(vreg[i], dx(DXIL::Op::ThreadIdInGroup, t_i32(), nullptr, { c32(i) })));
+	// A drawing stage's start values (check_inputs): the vertex's number in v0; the x and y of the pixel's position
+	// in v2 and v3, as the float's bits.
+	if (drawing && vertex_number_element >= 0)
+		emit(ctx.construct<StoreInst>(vreg[0], dx(DXIL::Op::LoadInput, t_i32(), t_i32(),
+		                                          { c32(uint32_t(vertex_number_element)), c32(0), c32(0),
+		                                            UndefValue::get(t_i32()) })));
+	if (drawing && position_element >= 0)
+		for (unsigned c = 0; c < 2 && 2 + c <= max_vgpr; c++)
+			emit(ctx.construct<StoreInst>(vreg[2 + c],
+			                              as_i(dx(DXIL::Op::LoadInput, t_f32(), t_f32(),
+			                                      { c32(uint32_t(position_element)), c32(0), c32(c),
+			                                        UndefValue::get(t_i32()) }))));
 	return true;
 }
 

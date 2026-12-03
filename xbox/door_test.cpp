@@ -194,6 +194,7 @@ struct Shader
 	{
 		const char *name;
 		uint32_t index, system_value, component_type, shader_register, mask, interpolation;
+		uint32_t use = ~0u;  // the components the shader reads (the mask word's second byte); all of the mask if not given
 	};
 	std::vector<Element> inputs = {}, outputs = {};
 };
@@ -218,7 +219,7 @@ Bytes signature_part(const std::vector<Shader::Element> &elements)
 		set32(b, at + 12, e.system_value);
 		set32(b, at + 16, e.component_type);
 		set32(b, at + 20, e.shader_register);
-		set32(b, at + 24, e.mask | (e.mask << 8));
+		set32(b, at + 24, e.mask | ((e.use == ~0u ? e.mask : e.use) << 8));
 		b.insert(b.end(), e.name, e.name + std::strlen(e.name) + 1);
 	}
 	while (b.size() % 4)
@@ -1025,8 +1026,42 @@ int main(int argc, char **argv)
 	drawing_vertex_reads_start.code[0] = 0x7E000304u;  // v_mov_b32 v0, v4 (an input the vertex brings: not yet)
 	drawing_vertex_reads_start.expect_made = false;
 
+	// What a drawing shader receives at its start (D3): a vertex shader whose list names the vertex's number finds it
+	// in v0, made; one that reads v3 (taken to be the instance number, not confirmed) is not yet, by name. A pixel
+	// shader whose list says it reads exactly the x and y of its position finds them in v2 and v3, made; the register
+	// after its table's registers (s8 here) only moved into M0 is the chip's interpolation value, which the PC does
+	// not need, made; an interpolation weight (v0) read as a number is not yet.
+	Shader drawing_vertex_number = drawing_vertex;
+	drawing_vertex_number.name = "door_drawing_vertex_number";
+	drawing_vertex_number.code = {
+		0x7E020D00u,               // v_cvt_f32_u32 v1, v0 (the vertex's number)
+		0x7E0402F2u,               // v_mov_b32 v2, 1.0
+		0xF8000203u, 0x00000001u,  // exp param0 v1, v0 (x, y)
+		0xF80008CFu, 0x02010101u,  // exp pos0 v1, v1, v1, v2 done
+		0xBF810000u,               // s_endpgm
+	};
+	drawing_vertex_number.inputs = { { "SV_VertexID", 0, 6, 1, 0, 0x1, 0 } };
+	Shader drawing_vertex_reads_v3 = drawing_vertex;
+	drawing_vertex_reads_v3.name = "door_drawing_vertex_reads_v3_not_yet";
+	drawing_vertex_reads_v3.code[0] = 0x7E000303u;  // v_mov_b32 v0, v3
+	drawing_vertex_reads_v3.expect_made = false;
+	Shader drawing_pixel_position = drawing_pixel;
+	drawing_pixel_position.name = "door_drawing_pixel_position";
+	drawing_pixel_position.code[0] = 0x7E000302u;  // v_mov_b32 v0, v2 (the position's x)
+	drawing_pixel_position.code[1] = 0x7E020303u;  // v_mov_b32 v1, v3 (the position's y)
+	drawing_pixel_position.inputs = { { "SV_Position", 0, 1, 3, 0, 0xF, 4, 0x3 }, { "TEXCOORD", 0, 0, 3, 1, 0x3, 2 } };
+	Shader drawing_pixel_m0 = drawing_pixel;
+	drawing_pixel_m0.name = "door_drawing_pixel_interpolation_value";
+	drawing_pixel_m0.code.insert(drawing_pixel_m0.code.begin(), 0xBE800000u | (124u << 16) | (3u << 8) | 8u);  // s_mov_b32 m0, s8
+	Shader drawing_pixel_weight = drawing_pixel;
+	drawing_pixel_weight.name = "door_drawing_pixel_weight_as_number_not_yet";
+	drawing_pixel_weight.code[1] = 0x7E020300u;  // v_mov_b32 v1, v0 ... after v0 is written: so read it first
+	drawing_pixel_weight.code[0] = 0x7E020300u;  // v_mov_b32 v1, v0 (a weight read as a number)
+	drawing_pixel_weight.expect_made = false;
+
 	int failures = 0;
-	for (const Shader *s : { &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
+	for (const Shader *s : { &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
