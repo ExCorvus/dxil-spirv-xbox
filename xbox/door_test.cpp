@@ -509,6 +509,26 @@ int main(int argc, char **argv)
 	Shader cmpx_class_f16 = lanes_and_memory;
 	cmpx_class_f16.name = "door_wave64_cmpx_class_f16";
 	cmpx_class_f16.code[16] = 0x7D3E0101u;  // v_cmpx_class_f16 v1, v0
+	// The three mix multiply-adds in place of the conversion before the store (VOP3P opcodes 32, 33 and 34; two
+	// words each, so the branch over them is one word longer). All sources 32-bit floats, the result 32-bit. Made.
+	Shader fma_mix = lanes_and_memory;
+	fma_mix.name = "door_wave64_fma_mix_f32";
+	fma_mix.code[18] = 0xBF880004u;  // s_cbranch_execz 4
+	fma_mix.code[19] = 0xCC200002u;  // v_fma_mix_f32 v2, v4, v5, v1
+	fma_mix.code.insert(fma_mix.code.begin() + 20, 0x04060B04u);
+	// All sources 16-bit floats from the low halves, the result narrowed into the low half of v2. Made.
+	Shader fma_mixlo = lanes_and_memory;
+	fma_mixlo.name = "door_wave64_fma_mixlo_f16";
+	fma_mixlo.code[18] = 0xBF880004u;
+	fma_mixlo.code[19] = 0xCC214002u;  // v_fma_mixlo_f16 v2, v4.l, v5.l, v1.l
+	fma_mixlo.code.insert(fma_mixlo.code.begin() + 20, 0x1C060B04u);
+	// The first source from the high half, the second absolute, the third negated, clamped, the result into the
+	// high half of v2. Made.
+	Shader fma_mixhi = lanes_and_memory;
+	fma_mixhi.name = "door_wave64_fma_mixhi_f16_hi_abs_neg_clamp";
+	fma_mixhi.code[18] = 0xBF880004u;
+	fma_mixhi.code[19] = 0xCC22CA02u;  // v_fma_mixhi_f16 v2, v4.h, |v5.l|, -v1.l clamp
+	fma_mixhi.code.insert(fma_mixhi.code.begin() + 20, 0x9C060B04u);
 
 	// Wave32, 8 x 8 x 1 threads; a read-only texture at place 0 and a writable texture at place 1 of the table in
 	// s2; thread numbers in v0 and v1.
@@ -1332,7 +1352,7 @@ int main(int argc, char **argv)
 	int failures = 0;
 	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_built, &drawing_pixel_code_sampler_literal64, &drawing_pixel_code_sampler_literal64_top, &drawing_pixel_code_sampler_branch,&drawing_pixel_code_sampler_ways_differ, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
-	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &permlane16, &permlanex16, &class_f16, &class_f16_vop3, &cmpx_class_f16, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &permlane16, &permlanex16, &class_f16, &class_f16_vop3, &cmpx_class_f16, &fma_mix, &fma_mixlo, &fma_mixhi, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,
