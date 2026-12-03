@@ -5381,7 +5381,29 @@ bool Door::valu(const MInst &ins, unsigned op3, Value *s[3], const Operand ops[3
 	case 0x357: return put16(fout16(xbox("xbox.Med3_F32", t_f32(), { fsrc16(0), fsrc16(1), fsrc16(2) })));
 	case 0x377:
 	case 0x378:
-		return refuse_at(ins, "a lane permute across 16 lanes (v_permlane16)");
+	{
+		// v_permlane16_b32 / v_permlanex16_b32, as LLVM's public AMDGPU description has them (VOP3Instructions.td,
+		// AMDGPUInstCombineIntrinsic.cpp): lane J of each group of 16 takes src0 from the lane named by bits
+		// [4J+3:4J] of the 64-bit src2:src1 (src1 the low word), inside its own 16 lanes (permlane16) or the other 16
+		// of its 32 (permlanex16). op_sel bit 0 is "fetch inactive", bit 1 "bound control", the two bits the DPP word
+		// carries, read as there: a source lane whose EXEC bit is clear gives nothing unless fetch inactive is set;
+		// then bound control writes 0, else the destination keeps its old value.
+		Value *j = band(lane, c32(15));
+		Value *word = sel(icmp(Instruction::ICMP_ULT, j, c32(8)), s[1], s[2]);
+		Value *selv = band(lshr(word, mul(band(j, c32(7)), c32(4))), c32(15));
+		Value *base = band(lane, c32(~15u));
+		if (op3 == 0x378)
+			base = bxor(base, c32(16));
+		Value *src_lane = bor(base, selv);
+		Value *fetched = xbox("xbox.ReadLane.i32", t_i32(), { s[0], src_lane });
+		bool fi = opsel & 1, bound_ctrl = (opsel >> 1) & 1;
+		if (fi)
+			return put(fetched);
+		Value *src_active = nz(band(lshr(sel(icmp(Instruction::ICMP_ULT, src_lane, c32(32)), rs(kExecLo), rs(kExecHi)),
+		                                 band(src_lane, c32(31))),
+		                            c32(1)));
+		return put(sel(src_active, fetched, bound_ctrl ? c32(0) : rv(dst)));
+	}
 	case 0x15e:
 	{
 		// v_cvt_pk_u8_f32: one float to one byte at a byte place of src2.
