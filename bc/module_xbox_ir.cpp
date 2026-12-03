@@ -4879,6 +4879,40 @@ bool Door::valu(const MInst &ins, unsigned op3, Value *s[3], const Operand ops[3
 			for (unsigned i = 0; i < 10; i++)
 				cond = b_or(cond, b_and(kinds[i], nz(band(m, c32(1u << i)))));
 		}
+		else if (base == 0x8f)
+		{
+			// v_cmp_class_f16 (and v_cmpx_class_f16, 0x9f), as LLVM's public AMDGPU description numbers them for GFX10
+			// (VOPCInstructions.td): the same ten kinds as v_cmp_class_f32, read from the 16-bit value's own bits (the
+			// half op_sel names), so that a 16-bit denormal stays one: sign 0x8000, 5 exponent bits, quiet bit 0x200,
+			// 10 mantissa bits. Its abs and neg modifiers act on the sign bit.
+			Value *bits = half_lo(s[0], 0);
+			if (absm & 1)
+				bits = band(bits, c32(0x7fff));
+			if (negm & 1)
+				bits = bxor(bits, c32(0x8000));
+			Value *m = s[1];
+			Value *neg = nz(band(bits, c32(0x8000)));
+			Value *expo = band(lshr(bits, c32(10)), c32(0x1f));
+			Value *mant = band(bits, c32(0x3ff));
+			Value *exp_max = icmp(Instruction::ICMP_EQ, expo, c32(0x1f));
+			Value *mant_zero = icmp(Instruction::ICMP_EQ, mant, c32(0));
+			Value *is_nan = b_and(exp_max, b_not(mant_zero));
+			Value *quiet = nz(band(bits, c32(0x200)));
+			Value *is_inf = b_and(exp_max, mant_zero);
+			Value *exp_zero = icmp(Instruction::ICMP_EQ, expo, c32(0));
+			Value *is_zero = b_and(exp_zero, mant_zero);
+			Value *is_den = b_and(exp_zero, b_not(mant_zero));
+			Value *is_norm = b_and(b_not(exp_zero), b_not(exp_max));
+			Value *pos = b_not(neg);
+			Value *kinds[10] = {
+				b_and(is_nan, b_not(quiet)), b_and(is_nan, quiet), b_and(is_inf, neg), b_and(is_norm, neg),
+				b_and(is_den, neg), b_and(is_zero, neg), b_and(is_zero, pos), b_and(is_den, pos),
+				b_and(is_norm, pos), b_and(is_inf, pos)
+			};
+			cond = cb(false);
+			for (unsigned i = 0; i < 10; i++)
+				cond = b_or(cond, b_and(kinds[i], nz(band(m, c32(1u << i)))));
+		}
 		else if ((base >= 0x89 && base <= 0x8e) || (base >= 0xa9 && base <= 0xae))
 		{
 			bool sgn = base < 0xa0;
