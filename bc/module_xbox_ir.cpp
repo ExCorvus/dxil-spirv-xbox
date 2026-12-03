@@ -1113,7 +1113,7 @@ bool Door::descriptor_handle(const MInst &ins, unsigned first_reg, unsigned word
 // (packed_raw_buffer_offset) as in the program; either half names the same place. Read-only or writable is settled
 // by what the instruction does, by Windows' own rules: a sample or a gather takes a read-only view, a write or an
 // atomic a writable one, and words read with the scalar buffer load a read-only view (it can only read). Any other
-// plain read is not settled by that, and says so ("not yet").
+// plain read names a read-only view as well: the heap's places are not sorted.
 bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int want_cls, DXIL::ResourceKind kind,
                        Value **h, DXIL::ResourceType *cls_out, DXIL::ComponentType comp)
 {
@@ -1142,8 +1142,14 @@ bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int
 		kind = DXIL::ResourceKind::RawBuffer;
 	}
 	else
-		return refuse_at(ins, "a description taken from the resource heap by number and only read: read-only or "
-		                      "writable is not known yet");
+	{
+		// A plain read of a view taken from the heap by number, with nothing else the shader does to it: the door
+		// does not sort the heap's places into read-only and writable ones (ExCorvus, 2026-12-03: "you are sorting
+		// heaps"; "remove them"). A read needs no more than a read-only view, so that is what the card's shader
+		// names; the place holds whatever the program put there. Taken to be so, not measured: that the card reads
+		// a place the program filled with a writable view through a read-only name the same way.
+		t = DXIL::ResourceType::SRV;
+	}
 	Value *place = read_shadow(first_reg);
 	Value *from_heap = dx(DXIL::Op::CreateHandleFromHeap, t_handle(), nullptr, { place, cb(false), cb(false) });
 	// The view's properties as the shader language packs them: the kind in the low byte, bit 12 for a writable

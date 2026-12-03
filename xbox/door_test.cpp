@@ -933,13 +933,12 @@ int main(int argc, char **argv)
 	heap_sample_and_store.name = "door_heap_sample_and_store";
 	heap_sample_and_store.first = { { 5, 0, 1, 0, 2 }, { 4, 0, 0, 7, (1u << 8) | 0u } };
 	heap_sample_and_store.second = {};
-	// The images shader with the heap in s2: its first picture is only read, so read-only or writable is not known:
-	// "not yet", not made.
+	// The images shader with the heap in s2: its first picture is only read. The heap's places are not sorted into
+	// read-only and writable ones: a read names a read-only view. Made.
 	Shader heap_only_read = images;
-	heap_only_read.name = "door_heap_only_read_not_yet";
+	heap_only_read.name = "door_heap_only_read";
 	heap_only_read.first = { { 5, 0, 1, 0, 2 } };
 	heap_only_read.second = {};
-	heap_only_read.expect_made = false;
 	// A picture written at a place the shader computes itself: root constant s0 times 32 as the load's offset
 	// register. Made: view number s0 of the heap.
 	Shader heap_computed_place = {
