@@ -411,8 +411,10 @@ void decode_fields(Instruction* ins) {
             const bool plain = ins->format == WalkFormat::kVop3;
             const int used = plain ? vop3_source_count(ins->opcode) : 3;
             const bool compare = plain && vop3_is_compare(ins->opcode);
-            // The two-word form of v_readfirstlane_b32 (0x182) also writes a scalar register.
-            const bool scalar_dst = compare || (plain && ins->opcode == 0x182);
+            // The two-word form of v_readfirstlane_b32 (0x182) also writes a scalar register, and so does
+            // v_readlane_b32 (0x360): one lane's value into the scalar register its destination field names
+            // (LLVM VOP3Instructions.td, VOP_READLANE: the result is an SReg_32).
+            const bool scalar_dst = compare || (plain && (ins->opcode == 0x182 || ins->opcode == 0x360));
             if (scalar_dst) {
                 set_destination(ins, scalar_field(w0 & 0xFFu));
             } else if (!(plain && used == 0)) {
