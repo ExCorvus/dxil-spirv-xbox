@@ -8003,6 +8003,21 @@ bool Converter::Impl::emit_execution_modes_late()
 
 bool Converter::Impl::emit_execution_modes()
 {
+	// A vertex or pixel shader that names a wave size (only the Xbox door writes one for these stages: the lane
+	// count the program made the shader for, which its lane masks count on) hands it on as the calculating stages
+	// do, so that the caller can ask the driver for it.
+	if (execution_model == spv::ExecutionModelFragment || execution_model == spv::ExecutionModelVertex)
+	{
+		auto *wave_size_node = get_shader_property_tag(entry_point_meta, DXIL::ShaderPropertyTag::WaveSize);
+		if (wave_size_node)
+		{
+			auto *wave_size = llvm::cast<llvm::MDNode>(*wave_size_node);
+			execution_mode_meta.wave_size_min = get_constant_metadata(wave_size, 0);
+			execution_mode_meta.wave_size_max = 0;
+			execution_mode_meta.wave_size_preferred = 0;
+		}
+	}
+
 	switch (execution_model)
 	{
 	case spv::ExecutionModelGLCompute:

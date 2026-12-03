@@ -1123,7 +1123,7 @@ int main(int argc, char **argv)
 
 	// A pixel shader's outputs, the rest (D7): a colour exported in the compressed form (two 16-bit floats in each
 	// register), made; a depth exported beside the colour, made; a stencil value beside the depth, not yet; an export
-	// naming the live pixels after the shader has taken lanes out of its mask, not yet (the lane count, D10);
+	// naming the live pixels after the shader has taken lanes out of its mask, made with the pixel thrown away there;
 	// a colour output that is not float, not yet.
 	Shader drawing_pixel_compressed = drawing_pixel;
 	drawing_pixel_compressed.name = "door_drawing_pixel_colour_compressed";
@@ -1147,10 +1147,7 @@ int main(int argc, char **argv)
 	drawing_pixel_stencil.code[2] = 0xF8000083u;  // exp mrtz v1, v0 (depth and stencil)
 	drawing_pixel_stencil.expect_made = false;
 	Shader drawing_pixel_thrown = drawing_pixel;
-	drawing_pixel_thrown.name = "door_drawing_pixel_lane_mask_changed_not_yet";
-	// Not made yet: a drawing shader that changes its lane mask counts on its wave's lane count, which cannot be told
-	// to the PC for these stages yet (piece D10). The throwing away at the export is written and waits for that.
-	drawing_pixel_thrown.expect_made = false;
+	drawing_pixel_thrown.name = "door_drawing_pixel_thrown_away";
 	drawing_pixel_thrown.code.insert(drawing_pixel_thrown.code.begin() + 2,
 	                                 0xBE800000u | (126u << 16) | (3u << 8) | 128u);  // s_mov_b32 exec_lo, 0
 	Shader drawing_pixel_integer = drawing_pixel;
@@ -1158,8 +1155,22 @@ int main(int argc, char **argv)
 	drawing_pixel_integer.outputs = { { "SV_Target", 0, 64, 1, 0, 0xF, 0 } };
 	drawing_pixel_integer.expect_made = false;
 
+	// The lane count in drawing stages (D10): a shader that changes its lane mask names the count it was made for as
+	// its wave size. A pixel shader may name 32 or 64 (the thrown-away case above names 32). A vertex shader cannot
+	// be given a count by the PC's driver and runs with the vendor's ordinary one (AMD's 64 unless the switch says
+	// NVIDIA): one in the 64-lane form is made, one in the 32-lane form is not yet.
+	Shader drawing_vertex_lanes64 = drawing_vertex;
+	drawing_vertex_lanes64.name = "door_drawing_vertex_64_lanes";
+	drawing_vertex_lanes64.code.insert(drawing_vertex_lanes64.code.begin(),
+	                                   0xBE800000u | (126u << 16) | (4u << 8) | 126u);  // s_mov_b64 exec, exec
+	Shader drawing_vertex_lanes32 = drawing_vertex;
+	drawing_vertex_lanes32.name = "door_drawing_vertex_32_lanes_not_yet";
+	drawing_vertex_lanes32.code.insert(drawing_vertex_lanes32.code.begin(),
+	                                   0xBE800000u | (126u << 16) | (3u << 8) | 126u);  // s_mov_b32 exec_lo, exec_lo
+	drawing_vertex_lanes32.expect_made = false;
+
 	int failures = 0;
-	for (const Shader *s : { &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,

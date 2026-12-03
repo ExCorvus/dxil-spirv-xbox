@@ -6517,10 +6517,17 @@ bool Door::translate()
 	}
 	if (!build_blocks() || !decide_wave())
 		return false;
-	if (drawing && wave)
-		// How many lanes a drawing stage runs with cannot be told to the PC yet (the next pieces); a program whose
-		// lane masks count on it waits.
-		return refuse("a drawing shader whose lane masks count on its wave's lane count: not yet");
+	if (drawing && wave && in.stage == 1 && wave != vendor_lanes())
+	{
+		// The lane count a drawing shader's masks count on is handed on with the shader (its wave size), and the
+		// graphics library asks the driver for it. The PC's drivers take such a wish for a pixel shader; for a
+		// vertex shader they take none (AMD's and the public list of stages, 2026-12-03), and it runs with the
+		// vendor's ordinary count. A vertex shader made for another count waits.
+		char counts[96];
+		snprintf(counts, sizeof(counts), "the shader's %u, the vendor's ordinary %u", wave, vendor_lanes());
+		return refuse("a vertex shader whose lane masks count on a lane count the PC cannot be asked for in a vertex "
+		              "stage: not yet", counts);
+	}
 
 	// What the program does as a whole: whether it writes its lane mask, whether it uses the group's memory, and
 	// which vector registers it touches (the next one too: the second half of a 64-bit value).
