@@ -1167,7 +1167,71 @@ bool Door::sampler_handle(const MInst &ins, unsigned first_reg, Value **h)
 	{
 		if (f0.kind == FactKind::Conflict)
 			return refuse_at(ins, "a sampler that differs on the paths that reach its use");
-		return refuse_at(ins, "a sampler that comes from no sampler table (built in the code, or fixed)");
+		// Said with the reason, as a state: what the door holds about each of the sampler's four registers here, and
+		// the instruction before this one in the code that last writes each (for a scalar load: through which pair,
+		// at which byte, and what the door holds about that pair).
+		const bool first_reason = why.empty();
+		const bool answer = refuse_at(ins, "a sampler that comes from no sampler table (built in the code, or fixed)");
+		if (first_reason)
+		{
+			auto kind_name = [](FactKind k) {
+				switch (k)
+				{
+				case FactKind::None: return "nothing known";
+				case FactKind::Table: case FactKind::TableHi: return "a table's address";
+				case FactKind::SamplerTable: case FactKind::SamplerTableHi: return "a sampler table's address";
+				case FactKind::RootBuffer: case FactKind::RootBufferHi: return "a root buffer's address";
+				case FactKind::Heap: return "the resource heap's address";
+				case FactKind::Desc: return "a word of a description";
+				case FactKind::SamplerDesc: return "a word of a sampler";
+				default: return "different on different paths";
+				}
+			};
+			std::string detail;
+			unsigned last_pc = ~0u;
+			for (unsigned i = 0; i < 4; i++)
+			{
+				const unsigned r = first_reg + i;
+				char one[224];
+				snprintf(one, sizeof(one), "%ss%u holds %s", i ? "; " : "", r, kind_name(facts[r].kind));
+				detail += one;
+				const MInst *writer = nullptr;
+				for (auto &c : code())
+				{
+					if (c.pc >= ins.pc)
+						break;
+					std::array<bool, 128> rs{}, ws{};
+					std::array<bool, 256> rv{}, wv{};
+					register_use(c, rs, ws, rv, wv);
+					if (ws[r])
+						writer = &c;
+				}
+				if (!writer)
+				{
+					detail += ", written by no instruction before the sample";
+					continue;
+				}
+				if (unsigned(writer->pc) == last_pc)
+				{
+					detail += ", written by the same instruction";
+					continue;
+				}
+				last_pc = unsigned(writer->pc);
+				if (writer->format == WalkFormat::kSmem)
+				{
+					const unsigned base = writer->smem.sbase * 2;
+					snprintf(one, sizeof(one), ", last written by %s at 0x%x through s[%u:%u] at byte %u (s%u holds %s)",
+					         writer->name ? writer->name : "a scalar load", unsigned(writer->pc), base, base + 1,
+					         unsigned(writer->smem.offset), base, base <= kLastSgpr ? kind_name(facts[base].kind) : "?");
+				}
+				else
+					snprintf(one, sizeof(one), ", last written by %s at 0x%x",
+					         writer->name ? writer->name : isa_format_name(writer->format), unsigned(writer->pc));
+				detail += one;
+			}
+			why_detail = detail;
+		}
+		return answer;
 	}
 	uint32_t r = range(DXIL::ResourceType::Sampler, DXIL::ResourceKind::Sampler, f0.space, 0, ~0u);
 	*h = handle(DXIL::ResourceType::Sampler, r, read_shadow(first_reg));
@@ -2308,9 +2372,44 @@ bool Door::check_inputs()
 		return refuse("the program reads a user register its table does not name", unnamed_user + uses);
 	}
 	if (!other.empty())
+	{
+		// Said with the reason, as a state: the first instruction that reads each of them (up to eight), and for a
+		// pixel shader which register the door takes as the one after the table's last.
+		std::string uses;
+		unsigned said = 0;
+		for (unsigned r = 0; r <= kLastSgpr && said < 8; r++)
+		{
+			if (other.find("s" + std::to_string(r)) == std::string::npos)
+				continue;
+			const std::string exact = " " + other + " ";
+			if (exact.find(" s" + std::to_string(r) + " ") == std::string::npos)
+				continue;
+			for (auto &ins : code())
+			{
+				std::array<bool, 128> rs{}, ws{};
+				std::array<bool, 256> rv{}, wv{};
+				register_use(ins, rs, ws, rv, wv);
+				if (!rs[r])
+					continue;
+				char one[128];
+				snprintf(one, sizeof(one), "; s%u first read by %s at 0x%x", r,
+				         ins.name ? ins.name : isa_format_name(ins.format), unsigned(ins.pc));
+				uses += one;
+				said++;
+				break;
+			}
+		}
+		if (drawing && in.stage == 0)
+		{
+			char one[96];
+			snprintf(one, sizeof(one), "; the register after the table's last is s%d; %u user registers",
+			         interpolation_reg, unsigned(user_sgprs));
+			uses += one;
+		}
 		return refuse(drawing ? "a drawing shader reads a scalar register at its start beyond its user registers: not yet"
 		                      : "the program reads a register at its start that its setup words do not give it",
-		              other);
+		              other + uses);
+	}
 	if (drawing)
 	{
 		// What a vertex or pixel shader finds in its vector registers at its start. Known, and given:
