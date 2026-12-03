@@ -889,6 +889,20 @@ int main(int argc, char **argv)
 	by_element_no_size.name = "door_refused_buffer_by_element_no_size";
 	by_element_no_size.second = { { 0x0303, 0, 0, 0, 0x0204 } };
 	by_element_no_size.expect_made = false;
+	// A constant buffer read by element number: the table gives no element size for a constant buffer (word 3 is 0);
+	// its element is taken to be 16 bytes. Four words of element v0, and one word at byte 4 of it. Made.
+	Shader by_element_constants = {
+		"door_constant_buffer_by_element",
+		{
+			0xBE830380u,               // s_mov_b32 s3, 0
+			0xF4080401u, 0xFA000000u,  // s_load_dwordx4 s[16:19], s[2:3], 0x0
+			0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+			0xE0382000u, 0x80040200u,  // buffer_load_dwordx4 v[2:5], v0, s[16:19], 0 idxen
+			0xE0302004u, 0x80040600u,  // buffer_load_dword v6, v0, s[16:19], 0 idxen offset:4
+			0xBF810000u,               // s_endpgm
+		},
+		table_s2, { { 0x0302, 0, 0, 0, 0x0204 } }, { 64, 1, 1 }, 32, kUser4, 0, false, true,
+	};
 
 	// A fixed sampler as the module describes it: the first table's kind-4 entry (shader register s7) arrives through
 	// the pair s0:s1 (low byte of its last word) as number 1 (second byte); the program loads that sampler's 16 bytes
@@ -1214,7 +1228,7 @@ int main(int argc, char **argv)
 	int failures = 0;
 	for (const Shader *s : { &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
-	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,

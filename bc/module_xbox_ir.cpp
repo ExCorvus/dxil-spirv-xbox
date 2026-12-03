@@ -5381,13 +5381,24 @@ bool Door::emit_mubuf(const MInst &ins, bool typed_format, uint32_t)
 		byte = add(byte, c32(inst_offset));
 	if (idxen)
 	{
-		const uint32_t stride = facts[first_reg].stride;
+		uint32_t stride = facts[first_reg].stride;
+		// A constant buffer by element number: the shader's table gives no element size for a constant buffer. Its
+		// element is taken to be 16 bytes, the row the PC's own read of a constant buffer at a computed place counts
+		// in. Inferred, not measured on the Windows console: the program names no element size when it makes a
+		// constant-buffer view, and its shaders load four words for each number. The weave's own translator read
+		// these loads the same way until 2026-12-03 (whiwhi weave/shader_pc.cpp, indexed_constant_load), and the
+		// picture ExCorvus saw then was drawn by shaders read so.
+		if (!stride && cls == DXIL::ResourceType::CBV)
+			stride = 16;
 		if (!stride || (stride & 3))
 		{
-			char why[160];
+			const char *kind = cls == DXIL::ResourceType::CBV ? "a constant buffer"
+			                   : cls == DXIL::ResourceType::UAV ? "a writable buffer" : "a read-only buffer";
+			char why[200];
 			snprintf(why, sizeof(why),
 			         "a buffer access by element number whose element size the shader's table does not give in whole "
-			         "words (%u)", unsigned(stride));
+			         "words (%u, %s%s)", unsigned(stride), kind,
+			         facts[first_reg].kind == FactKind::RootBuffer ? ", a root buffer" : "");
 			return refuse_at(ins, why);
 		}
 		byte = add(byte, mul(rv(vaddr), c32(stride)));
