@@ -1093,8 +1093,36 @@ int main(int argc, char **argv)
 	drawing_vertex_position_slot.code[2] = 0xF80000D3u;  // exp pos1 v1, v0 (x, y)
 	drawing_vertex_position_slot.expect_made = false;
 
+	// A pixel shader's inputs (D6): attribute 0, channel x, interpolated in the chip's two steps into v2 and exported
+	// as the colour, made; the same taken with the interpolation move (the first vertex's value), made as a flat input;
+	// a second step without its first, not made; an attribute the list does not have, not made.
+	const auto vintrp = [](uint32_t op, uint32_t vdst, uint32_t attr, uint32_t chan, uint32_t vsrc) {
+		return 0xC8000000u | (vdst << 18) | (op << 16) | (attr << 10) | (chan << 8) | vsrc;
+	};
+	Shader drawing_pixel_interpolated = drawing_pixel;
+	drawing_pixel_interpolated.name = "door_drawing_pixel_input_interpolated";
+	drawing_pixel_interpolated.code = {
+		vintrp(0, 2, 0, 0, 0),     // v_interp_p1_f32 v2, v0, attr0.x
+		vintrp(1, 2, 0, 0, 1),     // v_interp_p2_f32 v2, v1, attr0.x
+		0xF800180Fu, 0x02020202u,  // exp mrt0 v2, v2, v2, v2 done vm
+		0xBF810000u,               // s_endpgm
+	};
+	Shader drawing_pixel_flat = drawing_pixel_interpolated;
+	drawing_pixel_flat.name = "door_drawing_pixel_input_flat";
+	drawing_pixel_flat.code[0] = 0x7E060280u;           // v_mov_b32 v3, 0
+	drawing_pixel_flat.code[1] = vintrp(2, 2, 0, 0, 2);  // v_interp_mov_f32 v2, p0, attr0.x
+	Shader drawing_pixel_second_alone = drawing_pixel_interpolated;
+	drawing_pixel_second_alone.name = "door_drawing_pixel_second_step_alone";
+	drawing_pixel_second_alone.code[0] = 0x7E040280u;  // v_mov_b32 v2, 0 (no first step)
+	drawing_pixel_second_alone.expect_made = false;
+	Shader drawing_pixel_no_attribute = drawing_pixel_interpolated;
+	drawing_pixel_no_attribute.name = "door_drawing_pixel_attribute_not_in_list";
+	drawing_pixel_no_attribute.code[0] = vintrp(0, 2, 1, 0, 0);
+	drawing_pixel_no_attribute.code[1] = vintrp(1, 2, 1, 0, 1);
+	drawing_pixel_no_attribute.expect_made = false;
+
 	int failures = 0;
-	for (const Shader *s : { &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,

@@ -434,6 +434,17 @@ private:
 	}
 	bool vertex_inputs_at_start = false;
 	void emit_vertex_inputs(bool at_start);
+	// A pixel shader's inputs (D6). The chip interpolates an attribute's component in two steps into one register
+	// (v_interp_p1, v_interp_p2), or takes the first vertex's value without interpolating (v_interp_mov with P0).
+	// Attribute n is the n-th register of the input elements without a system value, in rising order; the channel
+	// is that register's component (the weave's translator, measured on the program's pixel shaders). The PC
+	// interpolates itself: the second step, or the move, is the read of the input. An element read by the move is
+	// a constant (flat) input, whatever 'PSV0' says of it; one read both ways stops the shader.
+	std::vector<uint32_t> input_registers;
+	std::set<unsigned> flat_inputs, interpolated_inputs;
+	bool input_element(const MInst &ins, unsigned *id, unsigned *col, bool *is_float) const;
+	bool check_pixel_inputs();
+	bool emit_vintrp(const MInst &ins);
 	bool read_drawing_setup();
 	bool emit_exp(const MInst &ins);
 	bool output_element(const MInst &ins, unsigned channel, unsigned *id, unsigned *col, bool *is_float);
@@ -1570,6 +1581,13 @@ void Door::register_use(const MInst &ins, std::array<bool, 128> &rsr, std::array
 		w_s(ins.dst.index, d64 ? 2 : 1);
 		break;
 	}
+	case WalkFormat::kVintrp:
+		// The weights the two steps take are the chip's own and are not read as numbers here; the first step's
+		// half-way value in the destination is read by the second.
+		if (ins.opcode == 1)
+			r_v(ins.vintrp.vdst, 1);
+		w_v(ins.vintrp.vdst, 1);
+		break;
 	case WalkFormat::kSopc:
 	{
 		unsigned op = ins.opcode;
@@ -2368,7 +2386,7 @@ bool Door::check_inputs()
 			              "stands for", inputs);
 		if (uses_lds)
 			return refuse("a drawing shader uses group memory: not yet");
-		return true;
+		return check_pixel_inputs();
 	}
 	if (reads_tg_size && !wave)
 		return refuse("the program reads its group's wave count and place, and nothing says how many lanes its wave has");
@@ -3083,7 +3101,10 @@ bool Door::emit_instruction(const MInst &ins, size_t)
 		if (!drawing)
 			return refuse_at(ins, "an export (a drawing shader's output)");
 		return emit_exp(ins);
-	case WalkFormat::kVintrp: return refuse_at(ins, "an attribute interpolation (a drawing shader's input)");
+	case WalkFormat::kVintrp:
+		if (!drawing || in.stage != 0)
+			return refuse_at(ins, "an attribute interpolation outside a pixel shader");
+		return emit_vintrp(ins);
 	default: return refuse_at(ins, "an instruction of a format this door does not read");
 	}
 }
@@ -3105,6 +3126,89 @@ bool Door::read_drawing_setup()
 	                      (uint32_t(m[at + 3]) << 24);
 	user_sgprs = word >> 16;
 	thread_id_vgprs = 0;
+	return true;
+}
+
+// The input element an interpolation reads: attribute n is the n-th register of the elements without a system value,
+// the channel a component of it.
+bool Door::input_element(const MInst &ins, unsigned *id, unsigned *col, bool *is_float) const
+{
+	if (ins.vintrp.attr >= input_registers.size())
+		return false;
+	const auto &els = in.inputs.elements;
+	for (size_t i = 0; i < els.size(); i++)
+	{
+		const SignatureElement &e = els[i];
+		if (e.system_value != 0 || e.shader_register != input_registers[ins.vintrp.attr] ||
+		    !(e.mask & (1u << ins.vintrp.attrchan)))
+			continue;
+		unsigned first = 0;
+		while (first < 4 && !(e.mask & (1u << first)))
+			first++;
+		*id = unsigned(i);
+		*col = ins.vintrp.attrchan - first;
+		*is_float = e.component_type == 3;
+		return true;
+	}
+	return false;
+}
+
+// Every interpolation of the shader, read once in the order of its code before anything is written: each second
+// step follows a first step of the same attribute, channel and register; each names a component the input list
+// has; which elements are read interpolated and which flat.
+bool Door::check_pixel_inputs()
+{
+	std::map<unsigned, std::pair<unsigned, unsigned>> waiting;
+	for (auto &ins : code())
+	{
+		if (ins.format != WalkFormat::kVintrp)
+			continue;
+		if (in.stage != 0)
+			return refuse_at(ins, "an attribute interpolation outside a pixel shader");
+		const auto &f = ins.vintrp;
+		if (ins.opcode == 0)
+		{
+			waiting[f.vdst] = { f.attr, f.attrchan };
+			continue;
+		}
+		if (ins.opcode != 1 && ins.opcode != 2)
+			return refuse_at(ins, "an attribute interpolation of a form this door does not read");
+		if (ins.opcode == 2 && f.vsrc != 2)
+			return refuse_at(ins, "an interpolation move that does not take the first vertex's value");
+		if (ins.opcode == 1)
+		{
+			auto it = waiting.find(f.vdst);
+			if (it == waiting.end() || it->second.first != f.attr || it->second.second != f.attrchan)
+				return refuse_at(ins, "a second interpolation step without its first");
+			waiting.erase(it);
+		}
+		unsigned id = 0, col = 0;
+		bool is_float = false;
+		if (f.attr >= input_registers.size())
+			return refuse_at(ins, "an interpolation of an attribute the program's input list does not have");
+		if (!input_element(ins, &id, &col, &is_float))
+			return refuse_at(ins, "an interpolation of a component the input elements at that register do not have");
+		(ins.opcode == 2 ? flat_inputs : interpolated_inputs).insert(id);
+	}
+	for (unsigned id : flat_inputs)
+		if (interpolated_inputs.count(id))
+			return refuse("a pixel shader reads one input both flat and interpolated", in.inputs.elements[id].name);
+	return true;
+}
+
+// An interpolation written: the first step writes nothing (the PC interpolates in one), the second step and the
+// move read the input element's component into the destination register, a float as its bits.
+bool Door::emit_vintrp(const MInst &ins)
+{
+	if (ins.opcode == 0)
+		return true;
+	unsigned id = 0, col = 0;
+	bool is_float = false;
+	if (!input_element(ins, &id, &col, &is_float))
+		return refuse_at(ins, "an interpolation of a component the input elements at that register do not have");
+	Value *v = dx(DXIL::Op::LoadInput, is_float ? t_f32() : t_i32(), is_float ? t_f32() : t_i32(),
+	              { c32(id), c32(0), c32(col), UndefValue::get(t_i32()) });
+	wv(ins.vintrp.vdst, is_float ? as_i(v) : v);
 	return true;
 }
 
@@ -6334,6 +6438,9 @@ bool Door::emit_metadata()
 						if (p.name == e.name && !p.indexes.empty() && p.indexes[0] == e.index && p.interpolation &&
 						    p.interpolation < uint8_t(DXIL::InterpolationMode::Invalid))
 							mode = DXIL::InterpolationMode(p.interpolation);
+					// Read with the interpolation move: the first vertex's value, a constant input.
+					if (flat_inputs.count(unsigned(i)))
+						mode = DXIL::InterpolationMode::Constant;
 				}
 				signatures[output].push_back(node({ meta_u(uint32_t(i)), meta_s(e.name.c_str()),
 				                                    meta_u(uint32_t(type)), meta_u(uint32_t(semantic)),
@@ -6372,6 +6479,11 @@ bool Door::translate()
 			    std::find(param_registers.begin(), param_registers.end(), e.shader_register) == param_registers.end())
 				param_registers.push_back(e.shader_register);
 		std::sort(param_registers.begin(), param_registers.end());
+		for (auto &e : in.inputs.elements)
+			if (e.system_value == 0 &&
+			    std::find(input_registers.begin(), input_registers.end(), e.shader_register) == input_registers.end())
+				input_registers.push_back(e.shader_register);
+		std::sort(input_registers.begin(), input_registers.end());
 	}
 	else
 	{
