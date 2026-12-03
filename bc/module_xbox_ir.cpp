@@ -616,6 +616,17 @@ private:
 	                 Value **h, DXIL::ResourceType *cls_out, DXIL::ComponentType comp);
 	bool sampler_handle(const MInst &ins, unsigned first_reg, Value **h, bool compare = false);
 	bool fixed_sampler_handle(const MInst &ins, unsigned first_reg, bool compare, Value **h);
+	// The scalar registers whose value is a constant, at the start of each block: known only where every way into
+	// the block brings the same value (worked out once per shader, when a sampler built in the code is first met).
+	struct Consts
+	{
+		std::array<bool, 128> known{};
+		std::array<uint32_t, 128> val{};
+	};
+	void const_step(const MInst &c, Consts &s) const;
+	bool run_consts();
+	std::vector<Consts> const_in;
+	bool consts_done = false, consts_ok = false;
 
 	// the memory the group shares
 	Value *lds_pointer(Value *byte, Value **inside);
@@ -1166,7 +1177,8 @@ bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int
 }
 
 // A sampler the shader builds itself: the values of its four registers at the sample are known from the
-// instructions of the sample's own block (constants moved and put together there). The four words are
+// instructions before it (constants moved and put together in the sample's block or in the blocks every way to it
+// runs through, the same value on every way). The four words are
 // then the sampler, as the card's sampler words describe one (AMD's published instruction set reference for this
 // generation, "Image Sampler": word 0 the three address modes, the anisotropy ratio, the compare function and the
 // filter mode; word 1 the smallest and largest level; word 2 the level bias and the four filters; word 3 the
@@ -1184,20 +1196,14 @@ bool Door::heap_handle(const MInst &ins, unsigned first_reg, unsigned words, int
 //   linear); 24..25 the border colour (0 transparent black, 1 opaque black, 2 opaque white); 26..37 the smallest level
 //   and 38..49 the largest (unsigned, 8 fraction bits); 50..60 the level bias (signed, 5 fraction bits: the card's
 //   bias has 8, and a sampler whose three lowest bias bits are not 0 is not written yet).
-bool Door::fixed_sampler_handle(const MInst &ins, unsigned first_reg, bool compare, Value **h)
+
+// One instruction's effect on the scalar registers whose value is a constant: plain moves of 32 and 64 bits, the
+// 16-bit move (s_movk_i32), and the two-source scalar operations on 32 bits whose sources are known. Any other
+// write makes a register unknown.
+void Door::const_step(const MInst &c, Consts &s) const
 {
-	// The four words' values, worked out instruction by instruction from the start of the block that holds the
-	// sample (inside one block every instruction before the sample runs, in order): plain moves of 32 and 64 bits,
-	// the 16-bit move (s_movk_i32), and the two-source scalar operations on 32 bits whose sources are known. Any
-	// other write makes a register unknown.
-	const auto &all = code();
-	const size_t at = size_t(&ins - all.data());
-	size_t from = 0;
-	for (auto &b : blocks)
-		if (b.first <= at && at <= b.last)
-			from = b.first;
-	std::array<bool, 128> known{};
-	std::array<uint32_t, 128> val{};
+	auto &known = s.known;
+	auto &val = s.val;
 	auto source = [&](const xbox_door::Operand &o, uint32_t &v) -> bool {
 		if (o.kind == xbox_door::OperandKind::kSgpr && o.index < 128 && known[o.index])
 		{
@@ -1211,9 +1217,7 @@ bool Door::fixed_sampler_handle(const MInst &ins, unsigned first_reg, bool compa
 		}
 		return false;
 	};
-	for (size_t k = from; k < at; k++)
 	{
-		const MInst &c = all[k];
 		std::array<bool, 128> rs{}, ws{};
 		std::array<bool, 256> rv{}, wv{};
 		register_use(c, rs, ws, rv, wv);
@@ -1290,12 +1294,94 @@ bool Door::fixed_sampler_handle(const MInst &ins, unsigned first_reg, bool compa
 			}
 		}
 	}
+}
+
+// The constants at the start of each block, carried along the ways the program can take. A block's start knows a
+// register only when every way into it that has been worked out brings it known and with the same value; at the
+// program's start nothing is known. Repeated until nothing changes (a register only ever goes from known to unknown).
+bool Door::run_consts()
+{
+	if (consts_done)
+		return consts_ok;
+	consts_done = true;
+	const auto &all = code();
+	const_in.assign(blocks.size(), Consts{});
+	std::vector<Consts> out(blocks.size());
+	std::vector<bool> out_known(blocks.size(), false);
+	bool changed = true;
+	unsigned rounds = 0;
+	while (changed)
+	{
+		if (++rounds > 1000)
+			return consts_ok = false;
+		changed = false;
+		for (size_t bi = 0; bi < blocks.size(); bi++)
+		{
+			auto &b = blocks[bi];
+			Consts in_c;
+			bool reached = bi == 0;
+			bool first = bi != 0;
+			for (int p : b.pred)
+			{
+				if (!out_known[p])
+					continue;
+				reached = true;
+				if (first)
+				{
+					in_c = out[p];
+					first = false;
+					continue;
+				}
+				for (unsigned r = 0; r < 128; r++)
+					if (in_c.known[r] && (!out[p].known[r] || out[p].val[r] != in_c.val[r]))
+						in_c.known[r] = false;
+			}
+			if (bi == 0)
+				in_c.known.fill(false);  // the program's start: what it is given is not a constant of its code
+			if (!reached)
+				continue;
+			const_in[bi] = in_c;
+			Consts s = in_c;
+			for (size_t i = b.first; i <= b.last; i++)
+				const_step(all[i], s);
+			bool differs = !out_known[bi];
+			for (unsigned r = 0; r < 128 && !differs; r++)
+				differs = s.known[r] != out[bi].known[r] || (s.known[r] && s.val[r] != out[bi].val[r]);
+			if (differs)
+			{
+				out[bi] = s;
+				out_known[bi] = true;
+				changed = true;
+			}
+		}
+	}
+	return consts_ok = true;
+}
+
+bool Door::fixed_sampler_handle(const MInst &ins, unsigned first_reg, bool compare, Value **h)
+{
+	// The four words' values at the sample: the constants the ways into the sample's block bring (run_consts), then
+	// the block's own instructions before the sample, in order. A word that differs between the ways is not known.
+	const auto &all = code();
+	const size_t at = size_t(&ins - all.data());
+	size_t from = 0, bi_at = 0;
+	for (size_t bi = 0; bi < blocks.size(); bi++)
+		if (blocks[bi].first <= at && at <= blocks[bi].last)
+		{
+			from = blocks[bi].first;
+			bi_at = bi;
+		}
+	Consts s;
+	if (run_consts() && bi_at < const_in.size())
+		s = const_in[bi_at];
+	for (size_t k = from; k < at; k++)
+		const_step(all[k], s);
 	uint32_t w[4] = {};
 	for (unsigned i = 0; i < 4; i++)
 	{
-		if (first_reg + i >= 128 || !known[first_reg + i])
+		if (first_reg + i >= 128 || !s.known[first_reg + i])
 			return false;
-		w[i] = val[first_reg + i];
+		w[i] = s.val[first_reg + i];
 	}
 	const uint32_t clamp_x = w[0] & 7, clamp_y = (w[0] >> 3) & 7, clamp_z = (w[0] >> 6) & 7;
 	const uint32_t aniso = (w[0] >> 9) & 7, func = (w[0] >> 12) & 7, unnormalized = (w[0] >> 15) & 1;
