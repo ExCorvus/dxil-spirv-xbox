@@ -408,7 +408,8 @@ private:
 	unsigned thread_id_vgprs = 1;
 	// A drawing stage (a vertex or pixel shader, 'PSV0' stage 1 or 0): no group, no thread numbers; its inputs and
 	// outputs are the program's own lists ('ISG1', 'OSG1'). The parameters a vertex shader exports (targets 32 and
-	// up) are the registers of the output elements without a system value, in register order.
+	// up) are the registers of every output element but the position, in rising order, each register once (the
+	// weave's translator, measured on the program's vertex shaders).
 	bool drawing = false;
 	std::vector<uint32_t> param_registers;
 	// What a drawing stage finds in its registers at its start, as far as it is known (check_inputs):
@@ -3147,8 +3148,8 @@ void Door::emit_vertex_inputs(bool at_start)
 
 // The output element an export writes for one of its four channels, by AMD's public export targets: 0 to 7 the
 // colour targets (the element with system value 64, "a render target", and that index), 12 the position (system
-// value 1), 32 and up the parameters (the k-th register of the elements without a system value). The channel is a
-// component of the element's register; the element must name it in its mask.
+// value 1), 32 and up the parameters (the k-th register of the elements that are not the position). The channel is
+// a component of the element's register; false when no element at that register names it in its mask.
 bool Door::output_element(const MInst &ins, unsigned channel, unsigned *id, unsigned *col, bool *is_float)
 {
 	const uint32_t tgt = ins.exp.tgt;
@@ -3162,7 +3163,7 @@ bool Door::output_element(const MInst &ins, unsigned channel, unsigned *id, unsi
 		else if (in.stage == 1 && tgt == 12)
 			match = e.system_value == 1;
 		else if (in.stage == 1 && tgt >= 32 && tgt - 32 < param_registers.size())
-			match = e.system_value == 0 && e.shader_register == param_registers[tgt - 32];
+			match = e.system_value != 1 && e.shader_register == param_registers[tgt - 32];
 		if (!match || !(e.mask & (1u << channel)))
 			continue;
 		unsigned first = 0;
@@ -3177,9 +3178,14 @@ bool Door::output_element(const MInst &ins, unsigned channel, unsigned *id, unsi
 }
 
 // An export: each enabled channel's register stored into the output element it names (dx.op.storeOutput), in the
-// lanes that are live. Not yet: the compressed form (two 16-bit values in a register), the depth, stencil and mask
-// export (target 8), the other position slots (13 to 15), the primitive export (20), and a pixel export that names
-// the valid mask while the program changes its lane mask (which pixels it throws away - the next pieces).
+// lanes that are live. A channel no element of the target names is left out: the program's shaders export whole
+// registers to outputs of fewer components. A parameter of a vertex shader whose list has nothing but the position
+// is left out whole: no output receives it and no pixel shader's list can name it (both the weave's translator's
+// readings of the program's shaders). Not made, by name: a parameter past the list's registers when the list has
+// some; the further position slots (13 to 15: which of them carries the clip and cull distances, the point size,
+// the layer or the viewport is the chip's setup, and nothing read so far says it); the primitive export (20).
+// Not yet: the compressed form (two 16-bit values in a register), the depth, stencil and mask export (target 8),
+// and a pixel export that names the valid mask while the program changes its lane mask (the next pieces).
 bool Door::emit_exp(const MInst &ins)
 {
 	const uint32_t tgt = ins.exp.tgt;
@@ -3190,7 +3196,16 @@ bool Door::emit_exp(const MInst &ins)
 	if (in.stage == 0 && tgt == 8)
 		return refuse_at(ins, "an export of depth, stencil or sample mask: not yet");
 	if (in.stage == 1 && tgt >= 13 && tgt <= 15)
-		return refuse_at(ins, "an export to a further position slot (clip or cull distances, point size): not yet");
+		return refuse_at(ins, "an export to a further position slot (clip or cull distances, point size, layer or "
+		                      "viewport: which slot carries which is not known): not yet");
+	if (in.stage == 1 && tgt == 20)
+		return refuse_at(ins, "a primitive export: not yet");
+	if (in.stage == 1 && tgt >= 32 && tgt - 32 >= param_registers.size())
+	{
+		if (param_registers.empty())
+			return true;  // nothing but the position is declared: no output receives the parameter
+		return refuse_at(ins, "an export of a parameter the program's output list has no register for");
+	}
 	if (in.stage == 0 && ins.exp.vm && exec_dynamic)
 		return refuse_at(ins, "a pixel export naming the live pixels while the program changes its lane mask: not yet");
 	const bool known = (in.stage == 0 && tgt <= 7) || (in.stage == 1 && (tgt == 12 || tgt >= 32));
@@ -3201,6 +3216,17 @@ bool Door::emit_exp(const MInst &ins)
 		unsigned id, col;
 		Value *v;
 	};
+	// The target must stand for an element at all; a single channel it does not name is another matter.
+	{
+		bool any = false;
+		for (auto &e : in.outputs.elements)
+			any = any || (in.stage == 0 ? (e.system_value == 64 && e.index == tgt)
+			              : tgt == 12 ? e.system_value == 1
+			                          : (e.system_value != 1 && e.shader_register == param_registers[tgt - 32]));
+		if (!any)
+			return refuse_at(ins, in.stage == 0 ? "an export of a colour the program's output list does not have"
+			                                    : "an export of a position the program's output list does not have");
+	}
 	std::vector<Store> stores;
 	for (unsigned c = 0; c < 4; c++)
 	{
@@ -3209,7 +3235,7 @@ bool Door::emit_exp(const MInst &ins)
 		unsigned id = 0, col = 0;
 		bool is_float = false;
 		if (!output_element(ins, c, &id, &col, &is_float))
-			return refuse_at(ins, "an export to a component the program's output list does not name");
+			continue;
 		Value *v = rv(ins.exp.src[c]);
 		stores.push_back({ id, col, is_float ? as_f(v) : v });
 	}
@@ -6342,7 +6368,7 @@ bool Door::translate()
 		if (!in.has_inputs || !in.has_outputs)
 			return refuse("a drawing shader whose lists of inputs and outputs could not be read", lists);
 		for (auto &e : in.outputs.elements)
-			if (e.system_value == 0 &&
+			if (e.system_value != 1 &&
 			    std::find(param_registers.begin(), param_registers.end(), e.shader_register) == param_registers.end())
 				param_registers.push_back(e.shader_register);
 		std::sort(param_registers.begin(), param_registers.end());

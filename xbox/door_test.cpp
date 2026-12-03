@@ -1074,8 +1074,27 @@ int main(int argc, char **argv)
 	drawing_pixel_weight.code[0] = 0x7E020300u;  // v_mov_b32 v1, v0 (a weight read as a number)
 	drawing_pixel_weight.expect_made = false;
 
+	// A vertex shader's outputs (D5): a whole register exported to a parameter of two components, the other two left
+	// out, made; a parameter exported by a shader whose list has nothing but the position, left out, made; a second
+	// parameter when the list has one register for parameters, not made; a further position slot, not yet.
+	Shader drawing_vertex_whole_register = drawing_vertex;
+	drawing_vertex_whole_register.name = "door_drawing_vertex_whole_register";
+	drawing_vertex_whole_register.code[2] = 0xF800020Fu;  // exp param0 v1, v0, v0, v1 (all four channels)
+	drawing_vertex_whole_register.code[3] = 0x01000001u;
+	Shader drawing_vertex_position_only = drawing_vertex;
+	drawing_vertex_position_only.name = "door_drawing_vertex_position_only";
+	drawing_vertex_position_only.outputs = { { "SV_Position", 0, 1, 3, 0, 0xF, 0 } };
+	Shader drawing_vertex_parameter_past = drawing_vertex;
+	drawing_vertex_parameter_past.name = "door_drawing_vertex_parameter_past_list";
+	drawing_vertex_parameter_past.code[2] = 0xF8000213u;  // exp param1 v1, v0 (x, y): the list has one parameter
+	drawing_vertex_parameter_past.expect_made = false;
+	Shader drawing_vertex_position_slot = drawing_vertex;
+	drawing_vertex_position_slot.name = "door_drawing_vertex_further_position_slot_not_yet";
+	drawing_vertex_position_slot.code[2] = 0xF80000D3u;  // exp pos1 v1, v0 (x, y)
+	drawing_vertex_position_slot.expect_made = false;
+
 	int failures = 0;
-	for (const Shader *s : { &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
