@@ -479,6 +479,22 @@ int main(int argc, char **argv)
 		table_s2, buffer_uav, { 64, 1, 1 }, 0, kUser4 | kTgidX | kGroupMemory512, 260, false, true,
 	};
 
+	// The same with a lane permute across 16 lanes in place of the swizzle: v_permlane16_b32 v5, v1, s6, s7, the
+	// selects in s6 (lanes 0-7) and s7 (lanes 8-15) turning each group of 16 around. Made.
+	Shader permlane16 = lanes_and_memory;
+	permlane16.name = "door_wave64_permlane16";
+	permlane16.code.erase(permlane16.code.begin() + 13, permlane16.code.begin() + 15);
+	permlane16.code.insert(permlane16.code.begin() + 13, {
+		0xBE8603FFu, 0x89ABCDEFu,  // s_mov_b32 s6, 0x89abcdef
+		0xBE8703FFu, 0x01234567u,  // s_mov_b32 s7, 0x01234567
+		0xD7770005u, 0x001C0D01u,  // v_permlane16_b32 v5, v1, s6, s7
+	});
+	// The same across the two groups of 16 (v_permlanex16_b32), with fetch inactive and bound control set (op_sel
+	// bits 0 and 1). Made.
+	Shader permlanex16 = permlane16;
+	permlanex16.name = "door_wave64_permlanex16_fi_bound_ctrl";
+	permlanex16.code[17] = 0xD7781805u;  // v_permlanex16_b32 v5, v1, s6, s7 op_sel:[1,1]
+
 	// Wave32, 8 x 8 x 1 threads; a read-only texture at place 0 and a writable texture at place 1 of the table in
 	// s2; thread numbers in v0 and v1.
 	Shader images = {
@@ -1301,7 +1317,7 @@ int main(int argc, char **argv)
 	int failures = 0;
 	for (const Shader *s : { &drawing_pixel_code_sampler, &drawing_pixel_code_sampler_linear, &drawing_pixel_code_sampler_built, &drawing_pixel_code_sampler_literal64, &drawing_pixel_code_sampler_literal64_top, &drawing_pixel_code_sampler_branch,&drawing_pixel_code_sampler_ways_differ, &drawing_pixel_code_sampler_degamma, &drawing_pixel_start_register, &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
-	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
+	                         &high_registers, &by_element, &by_element_no_size, &by_element_constants, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &permlane16, &permlanex16,&images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
 	                         &shape_end_in_loop, &shape_skip_to_latch, &shape_break_when_no_lanes,
 	                         &shape_inner_to_outer, &shape_two_ways_back, &shape_jump_into_loop,
