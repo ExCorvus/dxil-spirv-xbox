@@ -1228,8 +1228,10 @@ void Door::const_step(const MInst &c, Consts &s) const
 			have = source(c.src[0], out);
 		else if (c.format == WalkFormat::kSop1 && c.opcode == 4 && c.source_count >= 1)
 		{
-			// A 64-bit move: from a known pair, or an integer inline constant (sign-extended to 64 bits). A
-			// literal word or a floating-point inline constant takes another form on 64 bits: not followed.
+			// A 64-bit move: from a known pair, an integer inline constant (sign-extended to 64 bits), or a literal
+			// word whose top bit is clear (the word is the lower half, the upper half is 0: zero and sign filling
+			// agree). A literal with its top bit set, or a floating-point inline constant, takes another form on 64
+			// bits: not followed yet.
 			const auto &o = c.src[0];
 			if (o.kind == xbox_door::OperandKind::kSgpr && o.index + 1 < 128 && known[o.index] && known[o.index + 1])
 			{
@@ -1239,6 +1241,11 @@ void Door::const_step(const MInst &c, Consts &s) const
 			else if (o.kind == xbox_door::OperandKind::kInline && o.value_known && o.index >= 128 && o.index <= 208)
 			{
 				out64 = uint64_t(int64_t(int32_t(o.value)));
+				have = wide = true;
+			}
+			else if (o.kind == xbox_door::OperandKind::kLiteral && o.value_known && !(o.value & 0x80000000u))
+			{
+				out64 = uint64_t(o.value);
 				have = wide = true;
 			}
 		}
