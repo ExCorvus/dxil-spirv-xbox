@@ -5703,16 +5703,22 @@ bool Door::emit_mimg(const MInst &ins)
 		return true;
 	}
 
-	// ---- samples: the address holds [z-compare][derivatives][coordinates][level or clamp] (the offset and bias
-	// forms are not read here).
+	// ---- samples: the address holds [bias][z-compare][derivatives][coordinates][level or clamp] (the offset forms
+	// are not read here). A sample whose level of detail the card works out from the neighbouring pixels (the plain,
+	// clamped and biased forms) is written in a pixel shader, as the PC's own such sample: the door's branches are
+	// the wave's own, so the pixels of a quad take them together. Outside a pixel shader it stays unread.
 	if (op >= 0x20 && op <= 0x3f)
 	{
 		const unsigned form = op & 7;  // 0 -, 1 _CL, 2 _D, 3 _D_CL, 4 _L, 5 _B, 6 _B_CL, 7 _LZ
 		const bool compare = (op & 8) != 0;
 		if (op & 0x10)
 			return refuse_at(ins, "a sample with an offset register");
-		if (form == 0 || form == 1 || form == 5 || form == 6)
+		const bool implicit = form == 0 || form == 1 || form == 5 || form == 6;
+		const bool biased = form == 5 || form == 6;
+		if (implicit && !(drawing && in.stage == 0))
 			return refuse_at(ins, "a sample whose level of detail comes from neighbouring lanes");
+		if (biased && compare)
+			return refuse_at(ins, "a comparing sample with a bias: not yet");
 		if (dim == 3)
 			return refuse_at(ins, "a sample from a cube image (the program's coordinates are already on a face)");
 		if (msaa)
@@ -5726,6 +5732,7 @@ bool Door::emit_mimg(const MInst &ins)
 		Value *s = nullptr;
 		if (!sampler_handle(ins, m.ssamp * 4, &s))
 			return false;
+		Value *bias = biased ? faddress() : nullptr;
 		Value *dref = compare ? faddress() : nullptr;
 		const unsigned grads = kImageGradients[dim];
 		Value *ddx[3] = { undef_f, undef_f, undef_f }, *ddy[3] = { undef_f, undef_f, undef_f };
@@ -5740,12 +5747,21 @@ bool Door::emit_mimg(const MInst &ins)
 		for (unsigned i = 0; i < coords_of[dim]; i++)
 			c[i] = faddress();
 		Value *lod = form == 4 ? faddress() : cf(0.0f);
-		Value *clamp = form == 3 ? faddress() : undef_f;
+		Value *clamp = (form == 3 || form == 1 || form == 6) ? faddress() : undef_f;
 		if (short_of_registers)
 			return refuse_at(ins, "an image address with more registers than its extra words name");
 		Vector<Value *> args = { h, s, c[0], c[1], c[2], c[3], undef_i, undef_i, undef_i };
 		DXIL::Op opx;
-		if (form == 4 || form == 7)
+		if (implicit)
+		{
+			opx = biased ? DXIL::Op::SampleBias : compare ? DXIL::Op::SampleCmp : DXIL::Op::Sample;
+			if (biased)
+				args.push_back(bias);
+			if (compare)
+				args.push_back(dref);
+			args.push_back(clamp);
+		}
+		else if (form == 4 || form == 7)
 		{
 			opx = compare ? DXIL::Op::SampleCmpLevel : DXIL::Op::SampleLevel;
 			if (compare)

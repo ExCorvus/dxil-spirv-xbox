@@ -1169,8 +1169,50 @@ int main(int argc, char **argv)
 	                                   0xBE800000u | (126u << 16) | (3u << 8) | 126u);  // s_mov_b32 exec_lo, exec_lo
 	drawing_vertex_lanes32.expect_made = false;
 
+	// Sampling in a pixel shader (D8): the fixed-sampler shader's picture and sampler, sampled at an interpolated
+	// input with the level of detail the card works out from the neighbouring pixels, the colour exported, made; the
+	// same with a bias, made; the same sample in a calculating shader, not made.
+	Shader drawing_pixel_sample = drawing_pixel;
+	drawing_pixel_sample.name = "door_drawing_pixel_sample";
+	drawing_pixel_sample.code = {
+		0xBE830380u,               // s_mov_b32 s3, 0
+		0xF40C0201u, 0xFA000000u,  // s_load_dwordx8 s[8:15], s[2:3], 0x0
+		0xF4080400u, 0xFA000010u,  // s_load_dwordx4 s[16:19], s[0:1], 0x10
+		0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+		vintrp(0, 0, 0, 0, 0),     // v_interp_p1_f32 v0, v0, attr0.x
+		vintrp(1, 0, 0, 0, 1),     // v_interp_p2_f32 v0, v1, attr0.x
+		vintrp(0, 1, 0, 1, 0),     // v_interp_p1_f32 v1, v0, attr0.y
+		vintrp(1, 1, 0, 1, 1),     // v_interp_p2_f32 v1, v1, attr0.y
+		0xF0800F08u, 0x00820400u,  // image_sample v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:2D
+		0xF800180Fu, 0x07060504u,  // exp mrt0 v4, v5, v6, v7 done vm
+		0xBF810000u,               // s_endpgm
+	};
+	drawing_pixel_sample.first = fixed_sampler.first;
+	drawing_pixel_sample.second = { { 0x0300, 0, 0, 0, 0x0208 } };
+	drawing_pixel_sample.rsrc2 = kUser4;
+	Shader drawing_pixel_sample_bias = drawing_pixel_sample;
+	drawing_pixel_sample_bias.name = "door_drawing_pixel_sample_bias";
+	drawing_pixel_sample_bias.code = {
+		0xBE830380u,               // s_mov_b32 s3, 0
+		0xF40C0201u, 0xFA000000u,  // s_load_dwordx8 s[8:15], s[2:3], 0x0
+		0xF4080400u, 0xFA000010u,  // s_load_dwordx4 s[16:19], s[0:1], 0x10
+		0xBF8CC07Fu,               // s_waitcnt lgkmcnt(0)
+		vintrp(0, 1, 0, 0, 0),     // v_interp_p1_f32 v1, v0, attr0.x
+		vintrp(1, 1, 0, 0, 1),     // v_interp_p2_f32 v1, v1, attr0.x
+		vintrp(0, 2, 0, 1, 0),     // v_interp_p1_f32 v2, v0, attr0.y
+		vintrp(1, 2, 0, 1, 1),     // v_interp_p2_f32 v2, v1, attr0.y
+		0x7E0002F2u,               // v_mov_b32 v0, 1.0 (the bias)
+		0xF0940F08u, 0x00820400u,  // image_sample_b v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:2D
+		0xF800180Fu, 0x07060504u,  // exp mrt0 v4, v5, v6, v7 done vm
+		0xBF810000u,               // s_endpgm
+	};
+	Shader sample_outside_pixel = fixed_sampler;
+	sample_outside_pixel.name = "door_sample_from_neighbours_outside_pixel";
+	sample_outside_pixel.code[8] = 0xF0800F08u;  // image_sample instead of image_sample_lz
+	sample_outside_pixel.expect_made = false;
+
 	int failures = 0;
-	for (const Shader *s : { &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
+	for (const Shader *s : { &drawing_pixel_sample, &drawing_pixel_sample_bias, &sample_outside_pixel, &drawing_vertex_lanes64, &drawing_vertex_lanes32, &drawing_pixel_compressed, &drawing_pixel_depth, &drawing_pixel_stencil, &drawing_pixel_thrown, &drawing_pixel_integer, &drawing_pixel_interpolated, &drawing_pixel_flat, &drawing_pixel_second_alone, &drawing_pixel_no_attribute, &drawing_vertex_whole_register, &drawing_vertex_position_only, &drawing_vertex_parameter_past, &drawing_vertex_position_slot, &drawing_vertex, &drawing_pixel, &drawing_vertex_reads_start, &drawing_vertex_no_element, &drawing_vertex_fetch, &drawing_vertex_number, &drawing_vertex_reads_v3,
 	                         &drawing_pixel_position, &drawing_pixel_m0, &drawing_pixel_weight, &heap_constants, &colour_turn, &heap_sample_and_store, &heap_only_read, &heap_computed_place, &heap_buffer_second_half,
 	                         &high_registers, &by_element, &by_element_no_size, &fixed_sampler, &both_forms, &flat_scratch, &other_register, &lanes_and_memory, &images, &images_16bit, &volume_16bit, &wave32_vcc_hi, &group_number,
 	                         &wave_place, &written_in_one_layer, &vector_written_in_one_layer, &descriptor_in_one_layer, &shape_lane_loop,
